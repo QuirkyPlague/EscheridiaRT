@@ -461,6 +461,8 @@ float3 SampleApproximateMie(
     float alpha,
     float draineWeight,
     inout PathRNG rng,
+    float2 phaseNoise,
+    bool usePhaseNoise,
     out float pdf,
     out float exactCosTheta)
 {
@@ -470,10 +472,13 @@ float3 SampleApproximateMie(
 
     bool sampleDraine = NextFloat(rng) < draineWeight;
     float g = sampleDraine ? clamp(gD, -0.99f, 0.99f) : clamp(gHG, -0.99f, 0.99f);
+    bool firstProposal = true;
     [loop]
     while (true)
     {
         float xi = NextFloat(rng);
+        if (usePhaseNoise && firstProposal) xi = phaseNoise.x;
+        firstProposal = false;
         float t = 2.0f * xi - 1.0f;
         float g2 = g * g;
         float denom = 1.0f + g * t;
@@ -486,7 +491,9 @@ float3 SampleApproximateMie(
             break;
     }
 
-    float phi = 2.0f * PI * NextFloat(rng);
+    float azimuth = NextFloat(rng);
+    if (usePhaseNoise) azimuth = phaseNoise.y;
+    float phi = 2.0f * PI * azimuth;
     float sinTheta = sqrt(max(0.0f, 1.0f - exactCosTheta * exactCosTheta));
 
     float3 tangent;

@@ -4,7 +4,7 @@
 #include "tonemapping.hlsl"
 
 // Same firefly-suppression trick as the old BloomDownscaleUniformPass (fragment.sc KarisAverage).
-float KarisWeight(float3 c) { return 1.0f / (1.0f + luminance(c)); }
+float KarisWeight(float3 c) { return 1.0f / (1.0f + max(luminanceACES(c), 0.0f)); }
 
 // Bilinear fetch from a full-size RW scratch buffer that only has valid data in its
 // [0, res) sub-rect, since compute UAVs have no SamplerState to filter with.

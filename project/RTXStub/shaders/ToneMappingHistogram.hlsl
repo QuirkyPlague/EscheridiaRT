@@ -1,6 +1,7 @@
 #include "Include/Generated/Signature.hlsl"
 #include "Include/Util.hlsl"
 #include "Include/settings.hlsl"
+#include "Include/tonemapping.hlsl"
 
 static const uint HISTOGRAM_FIRST_BIN = 1;
 static const uint HISTOGRAM_BIN_COUNT = 255;
@@ -44,7 +45,7 @@ void ToneMappingHistogram(
         bool isTerrain = isfinite(pathLength) && pathLength < SKY_PATH_LENGTH_THRESHOLD;
         pixelWeight = isTerrain ? TERRAIN_EXPOSURE_WEIGHT : SKY_EXPOSURE_WEIGHT;
         float3 sceneColor = outputBufferFinal[pixelPos].rgb;
-        pixelLuminance = max(dot(sceneColor, float3(0.2126, 0.7152, 0.0722)), 0.0);
+        pixelLuminance = max(luminanceACES(sceneColor), 0.0);
         pixelCount = 1;
     }
 

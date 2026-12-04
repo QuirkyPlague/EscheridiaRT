@@ -27,7 +27,7 @@
         }
     };
 
-    DirectLight sampleDirectLightData(in float3 direction, in float3 color, in float intensity, in float radius, in bool isActive, in SurfaceInfo surface, in float3 shadowPosition, float3 N, in float3 geoNormal, in float3 viewDirection, in float3 diffuseWeight, in PathRNG rng, in bool hitWater, in bool isTwinSun)
+    DirectLight sampleDirectLightData(in float3 direction, in float3 color, in float intensity, in float radius, in bool isActive, in SurfaceInfo surface, in float3 shadowPosition, float3 N, in float3 geoNormal, in float3 viewDirection, in float3 diffuseWeight, in PathRNG rng, in bool hitWater, in bool isTwinSun, in float2 sunXi)
     {
         DirectLight light;
         light.setUp(direction, color, intensity, radius, isActive);
@@ -36,7 +36,7 @@
         shadowPayload payload;
         RayDesc ray;
         ray.Origin = offset_ray(shadowPosition, geoNormal);
-        ray.Direction = randConeJitter(light.direction, light.radius, NextFloat2(rng));
+        ray.Direction = randConeJitter(light.direction, light.radius, sunXi);
         ray.TMin = 0.000;
         ray.TMax = 1000;
         TraceShadowRay(ray, payload);
@@ -113,8 +113,9 @@
 
         float pdfSun = max(PDF_SunCone(isTwinSun), 1e-4);
        
-        light.color *= light.intensity;
-        light.radiance += light.color  * BRDF * NdotL * light.shadowTransmittance * fogExtinction / pdfSun; 
+        light.color = LinearSRGBToACES(light.color * fogExtinction * payload.glassTransmission) * light.intensity;
+        
+        light.radiance += light.color * BRDF * NdotL * light.shadowTransmittance / pdfSun;
         return light;
     }
 
@@ -143,8 +144,8 @@
         float pdfSun = max(PDF_SunCone(isTwinSun), 1e-4);
         float3 fogExtinction = GetAtmosphereSunTransmittance(position, ray.Direction, hitWater);
         light.direction = ray.Direction;
-        light.color *= light.intensity;
-        light.radiance =light.color * light.shadowTransmittance * fogExtinction / pdfSun;
+        light.color = LinearSRGBToACES(light.color * fogExtinction * payload.glassTransmission) * light.intensity;
+        light.radiance = light.color * light.shadowTransmittance / pdfSun;
         return light;
     }
 

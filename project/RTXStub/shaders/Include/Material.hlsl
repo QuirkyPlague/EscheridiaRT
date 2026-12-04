@@ -53,7 +53,7 @@
         hitInfo.objectInstanceIndex = q.CommittedInstanceIndex();
         hitInfo.primitiveId = q.CommittedPrimitiveIndex();
         return hitInfo;
-    }
+    };
 
     HitInfo GetCandidateHitInfo(RayQuery<RAY_FLAG_NONE> q)
     {
@@ -65,7 +65,7 @@
         hitInfo.objectInstanceIndex = q.CandidateInstanceIndex();
         hitInfo.primitiveId = q.CandidatePrimitiveIndex();
         return hitInfo;
-    }
+    };
 
     struct GeometryInfo
     {
@@ -82,9 +82,6 @@
         float3 vertexNormal; // May be invalid for certain objects, check if normalByteOffset is not 0
         float4 color;
         float2 uv0;
-        // float2 uv1;
-        // float2 uv2;
-        // float2 uv3;
         uint pbrTextureDataIndex; // Optional, equals to kInvalidPBRTextureHandle if inapplicable.
         float3 previousPosition; // Optional, equals to 0 by default. Check for kObjectInstanceFlagHasMotionVectors flag to see if it's applicable.
     };
@@ -143,13 +140,8 @@
         if (!colorByteOffset) geometryInfo.color = 1;
 
         geometryInfo.modelNormal = normalize(cross((positions[1] - positions[0]), (positions[2] - positions[0])));
-        // vertexNormal = normalize(vertexNormal); // Vertex normal is not normalized as GeometryInfo is meant to pass raw attribute values.
 
         // To compute tangent and bitangent (aligned to UV), we have to solve for T and B from:
-
-        // |T.x, B.x|                                |v1.x-v0.x, v2.x-v0.x|
-        // |T.y, B.y| * |uv1.x-uv0.x, uv2.x-uv0.x| = |v1.y-v0.y, v2.y-v0.y|
-        // |T.z, B.z|   |uv1.y-uv0.y, uv2.y-uv0.y|   |v1.z-v0.z, v2.z-v0.z|
 
         // In general form: A * B = C
         // Solution: A = C * transpose(inverse(transpose(B)))
@@ -257,7 +249,7 @@
         // A ray usually crosses both entry and exit interfaces. Split the material
         // tint across those interfaces so the pair applies the original tint once,
         // rather than squaring it and making colored glass too dark.
-        return sqrt(max(surfaceColor, 0.0f.xxx));
+        return sqrt(saturate(ACESToLinearSRGB(surfaceColor)));
     }
 
     // The following material code was created by combining shading logic from Actor, ActorGlint, ActorTint, and ActorMultiTexture materials
@@ -402,7 +394,6 @@
         bool isBanner = objectInstance.flags & kObjectInstanceFlagTextureAlphaControlsVertexColor && hitInfo.materialType == MATERIAL_TYPE_OPAQUE;
 
         Texture2D colorTex = textures[objectInstance.colourTextureIdx != 0xffff ? objectInstance.colourTextureIdx : g_view.missingTextureIndex];
-        Texture2D atlas = textures[objectInstance.colourTextureIdx];
         if (objectInstance.colourTextureIdx != 0xffff)
         {
             // Banner UV fix
@@ -417,8 +408,11 @@
         bool discardAlphaBlend = hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND && color.a == 0.0;
         
         // For some reason terrain is not treated as having 0.5 threshold so we have to also explicitly test for it, hence the `kObjectInstanceFlagChunk` part in below code.
+        // Filled maps in first person or in item frames should also be treated as having 0.5 treshold, so we check for them here, with `!objectInstance.flags`.
         surfaceInfo.shouldDiscard = hitInfo.materialType == MATERIAL_TYPE_ALPHA_TEST 
-        && (objectInstance.flags & (kObjectInstanceFlagAlphaTestThresholdHalf | kObjectInstanceFlagChunk) ? color.a < 0.5 : color.a == 0.0);
+        && (objectInstance.flags & (kObjectInstanceFlagAlphaTestThresholdHalf | kObjectInstanceFlagChunk) || !objectInstance.flags ? color.a < 0.5 : color.a == 0.0);
+        
+     
 
         if (objectInstance.flags & kObjectInstanceFlagHasSeasonsTexture)
         {
@@ -443,13 +437,11 @@
             vertColor.rgb = lerp(vertColor.rgb, 1.xxx, color.a);
         }
 
-         float emissive = 0.0;
+        float emissive = 0.0;
 
-     
+        
 
-        // Filled maps in first person or in item frames should also be treated as having 0.5 treshold, so we check for them here, with `!objectInstance.flags`.
-        surfaceInfo.shouldDiscard = hitInfo.materialType == MATERIAL_TYPE_ALPHA_TEST 
-        && (objectInstance.flags & (kObjectInstanceFlagAlphaTestThresholdHalf | kObjectInstanceFlagChunk) || !objectInstance.flags ? color.a < 0.5 : color.a == 0.0);
+        
         
         if (objectInstance.flags & kObjectInstanceFlagRemapTransparencyAlpha)
         {
@@ -501,7 +493,7 @@
         }
         if (hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND)
         surfaceInfo.shouldDiscard = discardAlphaBlend;
-       
+        
         // Filter for entity_alphatest materials
         if (!(objectInstance.flags & kObjectInstanceFlagChunk) &&
         objectInstance.objectCategory != MATERIAL_TYPE_ALPHA_BLEND &&
@@ -525,8 +517,6 @@
         }
         // textures are in srgb
         // the render target needs to be linear
-
-        //color.rgb =  SRGBToLinear(color.rgb);
         
         // Gather PBR data
         if (geometryInfo.pbrTextureDataIndex != kInvalidPBRTextureHandle)
@@ -624,7 +614,7 @@
                     emissive = (sample.a * sample.a) * 0.0125;
                 }
                 surfaceInfo.emissive = emissive;
-                surfaceInfo.color.rgb = portalColour;
+                surfaceInfo.color.rgb = LinearSRGBToACES(portalColour);
                 surfaceInfo.metalness = 1.0;
                 surfaceInfo.roughness = 1.0;
                 surfaceInfo.subsurface = 0.0;
@@ -639,12 +629,15 @@
                 float3 bitangent = safeNormalize(mul(geometryInfo.bitangent, (float3x3)objectInstance.modelToWorld), float3(0, 1, 0));
 
                 float3 texNormal = float3(0, 0, 1);
+                
+
                 if (pbr.flags & kPBRTextureDataFlagHasNormalTexture)
                 {
                     float2 texel = colorTex.SampleLevel(pointSampler, normalUV, 0).rg;
                     texel = 2 * texel - 1;
                     texNormal = float3(texel, sqrt(max(0, 1 - texel.x * texel.x - texel.y * texel.y)));
-                    //texNormal.xy = lerp(texNormal.xy, texNormal.xy * 0.5, 0.5);
+                 
+                    
                 }
                 else {
                     bool isPackedHeightmap = pbr.flags & kPBRTextureDataFlagHasPackedHeightNormalsTexture;
@@ -723,9 +716,12 @@
                 // TODO: in the future make normal computations relative to vertex normal (doesn't make sense to do it now since entities have no PBR textures and blocks have no vertex normals).
                 
                 
+               
 
                 surfaceInfo.normal = safeNormalize(mul(texNormal,float3x3(tangent,bitangent,geometryInfo.geometryNormal)), geometryInfo.geometryNormal);
                 
+                // artifically reduce normal strength to reduce artifacts
+                //surfaceInfo.normal = normalize(lerp(surfaceInfo.normal, geometryInfo.geometryNormal, 0.5)); 
                 
             }
         }
@@ -736,15 +732,12 @@
         if (!isEndPortal(objectInstance))
         {
             surfaceInfo.color = color.rgb;
-            surfaceInfo.color = SRGBToLinear(surfaceInfo.color);
+            surfaceInfo.color = LinearSRGBToACES(SRGBToLinear(surfaceInfo.color));
         }
         #if WHITE_FURNACE == 1
             surfaceInfo.color = 1.0.xxx;
-            //surfaceInfo.roughness = 0.86;
             surfaceInfo.metalness = 0.0;
-            //surfaceInfo.emissive = 0.0;
         #endif
-        //surfaceInfo.color = SRGBToLinear(surfaceInfo.color);
         F0 = lerp(F0, surfaceInfo.color, surfaceInfo.metalness);
         surfaceInfo.F0 = F0;
         surfaceInfo.alpha = color.a;
@@ -752,25 +745,6 @@
         
 
         return surfaceInfo;
-    }
-
-    bool AlphaTestHitLogic1(HitInfo hitInfo)
-    {
-        #if CULL_GLASS_BACK_FACES
-            if (hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND && !hitInfo.frontFacing)
-            return false;
-        #endif
-        // If this logic runs for non-alphatested things, always register a hit.
-        if (hitInfo.materialType != MATERIAL_TYPE_ALPHA_TEST)
-        return true;
-
-        // Tip: instead of calculating material every time, you can calculate UVs during CalculateFaceData pass and cache them in faceUvBuffers.
-        // Then during alpha testing, cached UVs can be used to sample texture(s) instead of using expensive material and geometry computations.
-        ObjectInstance obj = objectInstances[hitInfo.objectInstanceIndex];
-        GeometryInfo geometryInfo = GetGeometryInfo(hitInfo, obj);
-        SurfaceInfo surfaceInfo = MaterialVanilla(hitInfo, geometryInfo, obj);
-
-        return !surfaceInfo.shouldDiscard;
     }
 
     // creating a struct for the water material set up since it has more going on
@@ -809,7 +783,8 @@
 
             float3 flatNormal = geom.geometryNormal;
             
-            /*
+            
+            
             GerstnerSample wave;
             
             #if ENABLE_WATER_PARALLAX
@@ -820,7 +795,7 @@
                 direction,
                 flatNormal,
                 g_view.waveWorksOriginInSteveSpace.xz,
-                g_view.time * 0.85,
+                g_view.time * 0.93,
                 waveFade,
                 displacedPos,
                 wave
@@ -873,8 +848,10 @@
             // Fade waves out with distance
             float fade = 1.15 - exp(-distanceFromPlayer / 32);
 
-            roughness = lerp(0.235, roughness, waveFade);
-            */
+            normal = lerp(normal, flatNormal, fade);
+            
+            // roughness = lerp(0.235, roughness, waveFade);
+            
 
             
             

@@ -142,16 +142,34 @@ float4 SampleBlueNoise(uint2 pixelCoord, uint layerIndex) {
     return blueNoiseTexture.Sample(defaultSampler, float3(uv, layerIndex));
 }
 
+#ifndef BLUE_NOISE_R2_TEMPORAL
+#define BLUE_NOISE_R2_TEMPORAL 1
+#endif
+
 float4 LoadBlueNoise(uint2 texelCoord, uint layerIndex) {
     uint2 wrappedCoord = texelCoord % uint2(kBlueNoiseTextureSize, kBlueNoiseTextureSize);
+#if BLUE_NOISE_R2_TEMPORAL
+    // The frame advance comes from the R2 offset instead, so the layer only separates bounces.
+    uint temporalLayer = layerIndex % kBlueNoiseLayerCount;
+#else
     uint temporalLayer = (g_view.frameCount + layerIndex) % kBlueNoiseLayerCount;
+#endif
     uint3 noiseCoord = uint3(wrappedCoord, temporalLayer);
     return blueNoiseTexture.Load(uint4(noiseCoord, 0));
+}
+
+// R2 sequence (plastic-constant based) as a per-frame Cranley-Patterson rotation.
+// Fixed-point multiply wraps exactly, so there is no float precision loss at high frame counts.
+float2 R2Offset(uint frame) {
+    return float2(frame * 3242174889u, frame * 2447445413u) * (1.0f / 4294967296.0f);
 }
 
 float2 SampleSTBN2(uint2 pixelCoord, uint bounceIndex, uint sampleIndex) {
     float4 noise = LoadBlueNoise(pixelCoord, bounceIndex + sampleIndex);
     float2 value = float2(noise.x, noise.y);
+#if BLUE_NOISE_R2_TEMPORAL
+    value += R2Offset(g_view.frameCount);
+#endif
     float2 offset = float2(
         0.61803398875f * float(sampleIndex + 1u),
         0.38196601125f * float(sampleIndex + 1u));
@@ -160,7 +178,11 @@ float2 SampleSTBN2(uint2 pixelCoord, uint bounceIndex, uint sampleIndex) {
 
 float SampleSTBN1(uint2 pixelCoord, uint bounceIndex, uint sampleIndex) {
     float4 noise = LoadBlueNoise(pixelCoord, bounceIndex + sampleIndex);
-    return frac(noise.w + 0.61803398875f * float(sampleIndex + 1u));
+    float w = noise.w;
+#if BLUE_NOISE_R2_TEMPORAL
+    w += R2Offset(g_view.frameCount).x;
+#endif
+    return frac(w + 0.61803398875f * float(sampleIndex + 1u));
 }
 
 uint3 getDispatchDimensions() {
@@ -372,10 +394,18 @@ float getTime() {
 }
 
 float3 CosineHemisphereSampling(float2 u, float3 n) {
-    float r = sqrt(u.x);
-    float theta = 2.0 * PI * u.y;
+    // Shirley-Chiu concentric mapping keeps blue-noise stratification intact
+    float2 o = 2.0 * u - 1.0;
+    float2 d = 0.0;
+    if (o.x != 0.0 || o.y != 0.0)
+    {
+        float r, phi;
+        if (abs(o.x) > abs(o.y)) { r = o.x; phi = (PI / 4.0) * (o.y / o.x); }
+        else { r = o.y; phi = PI / 2.0 - (PI / 4.0) * (o.x / o.y); }
+        d = r * float2(cos(phi), sin(phi));
+    }
 
-    float3 p = float3(r * cos(theta), r * sin(theta), sqrt(max(0.0, 1.0 - u.x)));
+    float3 p = float3(d.x, d.y, sqrt(max(0.0, 1.0 - dot(d, d))));
     n = safeNormalize(n, float3(0, 1, 0));
 
     float3 up = abs(n.z) < 0.999 ? float3(0,0,1) : float3(1,0,0);
@@ -391,6 +421,22 @@ void buildOrthonormalBasis(float3 v, out float3 b1, out float3 b2) {
     float b = v.x * v.y * a;
     b1 = float3(1.0 + sign * v.x * v.x * a, sign * b, -sign * v.x);
     b2 = float3(b, sign + v.y * v.y * a, -v.y);
+}
+
+float3 getBentNormal(float3 geometryNormal, float3 shadingNormal, float3 viewToGeometryDirection) {
+    // If you find an issue with bent normals, revert to normal normal by #if 0
+    // Specular reflection in shading normal
+    float3 R = reflect(viewToGeometryDirection, shadingNormal);
+    float a = dot(geometryNormal, R);
+    if (a < 0) // Perturb normal
+    {
+        float b = max(0.001, dot(shadingNormal, geometryNormal));
+        return normalize(-viewToGeometryDirection + normalize(R - shadingNormal * a / b));
+    }
+    else {
+        return shadingNormal;
+    }
+
 }
 
 float3 randConeJitter(float3 dir, float radius, float2 jitter) {

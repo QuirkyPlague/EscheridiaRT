@@ -34,6 +34,55 @@ vec3 LinearToSrgb(vec3 lin) {
                   LinearToSrgbBranchingChannel(lin.b));
 }
 
+// Linear sRGB (Rec.709 primaries, D65) -> ACES2065-1 (AP0 primaries, ~D60)
+static const mat3 sRGB_to_AP0 = mat3(
+    0.4397010, 0.3829780, 0.1773350,
+    0.0897923, 0.8134230, 0.0967616,
+    0.0175440, 0.1115440, 0.8707040
+);
+
+// ACES2065-1 (AP0 primaries, ~D60) -> Linear sRGB (Rec.709 primaries, D65)
+static const mat3 AP0_to_sRGB = mat3(
+     2.52169, -1.13413, -0.38756,
+    -0.27648,  1.37272, -0.09624,
+    -0.01538, -0.15298,  1.16835
+);
+
+// ACES2065-1 (AP0) -> ACEScg (AP1) [Same white point, no chromatic adaptation needed]
+static const mat3 AP0_to_AP1 = mat3(
+     1.4514393161, -0.2365107469, -0.2149285693,
+    -0.0765537734,  1.1762296998, -0.0996759264,
+     0.0083161484, -0.0060324498,  0.9977163014
+);
+
+// ACEScg (AP1) -> ACES2065-1 (AP0)
+static const mat3 AP1_to_AP0 = mat3(
+     0.6954522414, 0.1406786965, 0.1638690622,
+     0.0447945634, 0.8596711185, 0.0955343182,
+    -0.0055258826, 0.0040252103, 1.0015006723
+);
+
+// Helper functions (expects linear input/output)
+vec3 LinearSRGBToACES(vec3 color)
+{
+    return mul(sRGB_to_AP0, color);
+}
+
+vec3 ACESToLinearSRGB(vec3 color)
+{
+    return mul(AP0_to_sRGB, color);
+}
+
+vec3 ACESToACEScg(vec3 color)
+{
+    return mul(AP0_to_AP1, color);
+}
+
+vec3 ACEScgToACES(vec3 color)
+{
+    return mul(AP1_to_AP0, color);
+}
+
 
 static const mat3 matrix_rec709_to_xyz=transpose(mat3(.412390917540,.357584357262,.180480793118,.212639078498,.715168714523,.072192311287,.019330825657,.119194783270,.950532138348));
 static const mat3 matrix_xyz_to_p3d65=transpose(mat3(2.49349691194,-.931383617919,-.402710784451,-.829488969562,1.76266406032,.023624685842,.035845830244,-.076172389268,.956884524008));
@@ -55,7 +104,8 @@ float KarisAverage(vec3 col){
     // Formula is 1 / (1 + luma)
     // luma = luminance(gamma_correct(hdr))
     
-     float luma = 0.0;     
+     col = max(ACESToLinearSRGB(col), vec3(0.0, 0.0, 0.0));
+     float luma = 0.0;
      #if COLOR_SPACE == 2
          luma = luminance(linearToRec2020OETF(col))*.25;
          #else
@@ -425,5 +475,297 @@ vec3 vhsFilter(vec2 uv,sampler2D bufferSampler,float time,vec2 resolution)
     
     return color;
     */
+
+    
+}
+
+// AP1 to Linear Rec.709 (includes Bradford D60 -> D65 chromatic adaptation)
+static const mat3 AP1_to_Rec709_D65 = mat3(
+     1.7050509927, -0.6217921207, -0.0832588720,
+    -0.1302564175,  1.1408047366, -0.0105483191,
+    -0.0240033568, -0.1289689761,  1.1529723329
+);
+
+static const mat3 RRT_SAT_MAT = mat3(
+    0.9708891487, 0.0269632706, 0.0021475807,
+    0.0108891487, 0.9869632706, 0.0021475807,
+    0.0108891487, 0.0269632706, 0.9621475807
+);
+
+static const mat3 ODT_SAT_MAT = mat3(
+    0.9490560000, 0.0471857000, 0.0037582700,
+    0.0190560000, 0.9771857000, 0.0037582700,
+    0.0190560000, 0.0471857000, 0.9337582700
+);
+
+static const vec3 AP1_RGB2Y = vec3(0.2722287168, 0.6740817658, 0.0536895174);
+
+float log10_approx(float x)
+{
+    return log(x) * 0.4342944819032518;
+}
+
+
+
+// Input/Output: Linear ACEScg (AP1)
+vec3 ACES13_GamutCompress(vec3 linAP1)
+{
+    float ach = max(linAP1.r, max(linAP1.g, linAP1.b));
+    if (ach <= 0.0) return linAP1;
+
+    vec3 dist = (ach - linAP1) / abs(ach);
+
+    const vec3 lim = vec3(1.147, 1.264, 1.312);
+    const vec3 thr = vec3(0.815, 0.803, 0.880);
+    const float pwr = 1.2;
+
+    vec3 scl = (lim - thr) / pow(pow((1.0 - thr) / (lim - thr), vec3(-pwr, -pwr, -pwr)) - 1.0, vec3(1.0 / pwr, 1.0 / pwr, 1.0 / pwr));
+
+    vec3 nd = dist;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (dist[i] > thr[i])
+        {
+            nd[i] = thr[i] + scl[i] * ((dist[i] - thr[i]) / scl[i]) /
+                    pow(1.0 + pow((dist[i] - thr[i]) / scl[i], pwr), 1.0 / pwr);
+        }
+    }
+
+    return ach - nd * abs(ach);
+}
+
+
+float rgb_2_saturation(vec3 rgb)
+{
+    float minVal = min(rgb.r, min(rgb.g, rgb.b));
+    float maxVal = max(rgb.r, max(rgb.g, rgb.b));
+    return (max(maxVal, 1e-10) - max(minVal, 1e-10)) / max(maxVal, 1e-2);
+}
+
+float rgb_2_yc(vec3 rgb)
+{
+    const float ycRadiusWeight = 1.75;
+    float r = rgb.r, g = rgb.g, b = rgb.b;
+    float chroma = sqrt(max(b * (b - g) + g * (g - r) + r * (r - b), 0.0));
+    return (b + g + r + ycRadiusWeight * chroma) / 3.0;
+}
+
+float sigmoid_shaper(float x)
+{
+    float t = max(1.0 - abs(x / 2.0), 0.0);
+    float y = 1.0 + sign(x) * (1.0 - t * t);
+    return y / 2.0;
+}
+
+float glow_fwd(float ycIn, float glowGainIn, float glowMid)
+{
+    if (ycIn <= (2.0 / 3.0) * glowMid)
+        return glowGainIn;
+    else if (ycIn >= 2.0 * glowMid)
+        return 0.0;
+    else
+        return glowGainIn * (glowMid / ycIn - 0.5);
+}
+
+float rgb_2_hue(vec3 rgb)
+{
+    if (rgb.r == rgb.g && rgb.g == rgb.b) return 0.0;
+    float hue = (180.0 / 3.14159265) * atan2(sqrt(3.0) * (rgb.g - rgb.b), 2.0 * rgb.r - rgb.g - rgb.b);
+    return (hue < 0.0) ? hue + 360.0 : hue;
+}
+
+float center_hue(float hue, float centerH)
+{
+    float hueCentered = hue - centerH;
+    if (hueCentered < -180.0) hueCentered += 360.0;
+    else if (hueCentered > 180.0) hueCentered -= 360.0;
+    return hueCentered;
+}
+
+float segmented_spline_c5_fwd(float x)
+{
+    const mat3 M = mat3(
+         0.5, -1.0,  0.5,
+        -1.0,  1.0,  0.5,
+         0.5,  0.0,  0.0
+    );
+    const float coefsLow[6]  = {-4.0000000000, -4.0000000000, -3.1573765773, -0.4852499958, 1.8477324706, 1.8477324706};
+    const float coefsHigh[6] = {-0.7185482425,  2.0810307172,  3.6681241237,  4.0000000000, 4.0000000000, 4.0000000000};
+    
+    const vec2 minPoint = vec2(0.18 * exp2(-15.0), 0.0001);
+    const vec2 midPoint = vec2(0.18, 4.8);
+    const vec2 maxPoint = vec2(0.18 * exp2(18.0), 10000.0);
+
+    float logx = log10_approx(max(x, 1e-10));
+    float logy;
+
+    if (logx <= log10_approx(minPoint.x))
+    {
+        logy = log10_approx(minPoint.y);
+    }
+    else if ((logx > log10_approx(minPoint.x)) && (logx < log10_approx(midPoint.x)))
+    {
+        float knot_coord = 3.0 * (logx - log10_approx(minPoint.x)) / (log10_approx(midPoint.x) - log10_approx(minPoint.x));
+        int j = int(knot_coord);
+        float t = knot_coord - float(j);
+        vec3 cf = vec3(coefsLow[j], coefsLow[j + 1], coefsLow[j + 2]);
+        vec3 monomials = vec3(t * t, t, 1.0);
+        logy = dot(monomials, mul(cf, M));
+    }
+    else if ((logx >= log10_approx(midPoint.x)) && (logx < log10_approx(maxPoint.x)))
+    {
+        float knot_coord = 3.0 * (logx - log10_approx(midPoint.x)) / (log10_approx(maxPoint.x) - log10_approx(midPoint.x));
+        int j = int(knot_coord);
+        float t = knot_coord - float(j);
+        vec3 cf = vec3(coefsHigh[j], coefsHigh[j + 1], coefsHigh[j + 2]);
+        vec3 monomials = vec3(t * t, t, 1.0);
+        logy = dot(monomials, mul(cf, M));
+    }
+    else
+    {
+        logy = log10_approx(maxPoint.y);
+    }
+    return pow(10.0, logy);
+}
+
+float segmented_spline_c9_fwd(float x)
+{
+    const mat3 M = mat3(
+         0.5, -1.0,  0.5,
+        -1.0,  1.0,  0.5,
+         0.5,  0.0,  0.0
+    );
+    const float coefsLow[10]  = {-1.6989700043, -1.6989700043, -1.4779000000, -1.2291000000, -0.8648000000, -0.4480000000, 0.0051800000, 0.4511080334, 0.9113744414, 0.9113744414};
+    const float coefsHigh[10] = { 0.5154386965,  0.8470437783,  1.1358000000,  1.3802000000,  1.5197000000,  1.5985000000, 1.6467000000, 1.6746091357, 1.6878733390, 1.6878733390};
+
+    vec2 minPoint = vec2(segmented_spline_c5_fwd(0.18 * exp2(-6.5)), 0.02);
+    vec2 midPoint = vec2(segmented_spline_c5_fwd(0.18), 4.8);
+    vec2 maxPoint = vec2(segmented_spline_c5_fwd(0.18 * exp2(6.5)), 48.0);
+
+    float logx = log10_approx(max(x, 1e-10));
+    float logy;
+
+    if (logx <= log10_approx(minPoint.x))
+    {
+        logy = log10_approx(minPoint.y);
+    }
+    else if ((logx > log10_approx(minPoint.x)) && (logx < log10_approx(midPoint.x)))
+    {
+        float knot_coord = 7.0 * (logx - log10_approx(minPoint.x)) / (log10_approx(midPoint.x) - log10_approx(minPoint.x));
+        int j = int(knot_coord);
+        float t = knot_coord - float(j);
+        vec3 cf = vec3(coefsLow[j], coefsLow[j + 1], coefsLow[j + 2]);
+        vec3 monomials = vec3(t * t, t, 1.0);
+        logy = dot(monomials, mul(cf, M));
+    }
+    else if ((logx >= log10_approx(midPoint.x)) && (logx < log10_approx(maxPoint.x)))
+    {
+        float knot_coord = 7.0 * (logx - log10_approx(midPoint.x)) / (log10_approx(maxPoint.x) - log10_approx(midPoint.x));
+        int j = int(knot_coord);
+        float t = knot_coord - float(j);
+        vec3 cf = vec3(coefsHigh[j], coefsHigh[j + 1], coefsHigh[j + 2]);
+        vec3 monomials = vec3(t * t, t, 1.0);
+        logy = dot(monomials, mul(cf, M));
+    }
+    else
+    {
+        logy = logx * 0.04 + (log10_approx(maxPoint.y) - 0.04 * log10_approx(maxPoint.x));
+    }
+    return pow(10.0, logy);
+}
+
+
+vec3 ACESApplyContrast(vec3 acesCG)
+{
+    vec3 magnitude = abs(acesCG);
+    float peak = max(max(magnitude.r, magnitude.g), max(magnitude.b, 1e-6));
+    return acesCG * pow(peak / 0.18, ACES_CONTRAST - 1.0);
+}
+
+vec3 ACESDisplayGamutCompress(vec3 rgb)
+{
+    float gray = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    if (gray <= 0.0 || gray >= 1.0) return vec3(gray, gray, gray);
+
+    vec3 chroma = rgb - vec3(gray, gray, gray);
+    float distance = 0.0;
+    for (int i = 0; i < 3; ++i)
+    {
+        float channelDistance = chroma[i] < 0.0
+            ? -chroma[i] / gray
+            : chroma[i] / (1.0 - gray);
+        distance = max(distance, channelDistance);
+    }
+
+    const float knee = 0.9;
+    float scale = 1.0;
+    if (distance > knee)
+    {
+        float compressed = knee + (1.0 - knee) * (1.0 - exp(-(distance - knee) / (1.0 - knee)));
+        scale = compressed / distance;
+    }
+
+    return clamp(vec3(gray, gray, gray) + scale * chroma, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+}
+
+vec3 ACEScgToDisplaySRGB(vec3 acesCG)
+{
+    // Step 1: Apply ACES 1.3 Gamut Compression in AP1
+    acesCG = ACES13_GamutCompress(acesCG);
+
+    // Step 2: Convert AP1 -> AP0 for the Reference Rendering Transform (RRT)
+    vec3 aces = mul(AP1_to_AP0, acesCG);
+
+    // Step 3: RRT Glow Module
+    float saturation = rgb_2_saturation(aces);
+    float ycIn = rgb_2_yc(aces);
+    float s = sigmoid_shaper((saturation - 0.4) / 0.2);
+    float addedGlow = 1.0 + glow_fwd(ycIn, 0.05 * s, 0.1);
+    aces *= addedGlow;
+
+    // Step 4: RRT Red Modifier
+    float hue = rgb_2_hue(aces);
+    float centeredHue = center_hue(hue, 0.0);
+    float hueWeight = smoothstep(0.0, 1.0, 1.0 - abs(centeredHue / 135.0));
+    hueWeight *= hueWeight;
+    aces.r += hueWeight * saturation * (0.03 - aces.r) * (1.0 - 0.85);
+
+    // Step 5: Convert AP0 -> AP1 & apply RRT Desaturation
+    vec3 rgbPre = max(vec3(0.0, 0.0, 0.0), mul(AP0_to_AP1, aces));
+    rgbPre = mul(RRT_SAT_MAT, rgbPre);
+
+    // Step 6: RRT Tone Scale (C5 Spline -> OCES)
+    vec3 rgbPost;
+    rgbPost.r = segmented_spline_c5_fwd(rgbPre.r);
+    rgbPost.g = segmented_spline_c5_fwd(rgbPre.g);
+    rgbPost.b = segmented_spline_c5_fwd(rgbPre.b);
+
+    // Step 7: ODT Tone Scale (C9 Spline -> 48-nit Cinema)
+    vec3 linearCV;
+    linearCV.r = segmented_spline_c9_fwd(rgbPost.r);
+    linearCV.g = segmented_spline_c9_fwd(rgbPost.g);
+    linearCV.b = segmented_spline_c9_fwd(rgbPost.b);
+
+    // Normalize 48-nit luminance to
+    const float CINEMA_WHITE = 48.0;
+    const float CINEMA_BLACK = 0.02;
+    linearCV = (linearCV - CINEMA_BLACK) / (CINEMA_WHITE - CINEMA_BLACK);
+
+    // Step 8: Dim Surround Compensation (Dark Cinema -> Dim Living Room/Monitor)
+    float Y = dot(linearCV, AP1_RGB2Y);
+    if (Y > 0.0)
+    {
+        float Y_dim = Y * pow(Y / 0.18, 0.9811 - 1.0);
+        linearCV *= (Y_dim / Y);
+    }
+
+    // Step 9: ODT Desaturation & Convert AP1 -> Linear sRGB (D65)
+    linearCV = mul(ODT_SAT_MAT, linearCV);
+    vec3 displayRGB = mul(AP1_to_Rec709_D65, linearCV);
+    #if ACES_DISPLAY_GAMUT_COMPRESSION
+    return ACESDisplayGamutCompress(displayRGB);
+    #else
+    return clamp(displayRGB, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    #endif
 }
 

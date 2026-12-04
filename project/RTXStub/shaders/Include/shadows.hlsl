@@ -31,26 +31,34 @@
         ObjectInstance obj = objectInstances[hitInfo.objectInstanceIndex];
         GeometryInfo geometryInfo = GetGeometryInfo(hitInfo, obj);
         SurfaceInfo surfaceInfo = MaterialVanilla(hitInfo, geometryInfo, obj);
-
         return !surfaceInfo.shouldDiscard;
     }
 
     struct shadowPayload { 
         float3 transmission; 
+        float3 glassTransmission; // Linear Rec.709, accumulated separately from AP0 attenuation.
         float3 refractionSurfacePos;
         float3 refractiveWeight;
         bool traversedRefraction;
         
     }; 
 
+    float3 ApplyGlassTransmission(float3 lightACES, float3 glassTransmission)
+    {
+        if (all(glassTransmission == 1.0f)) return lightACES;
+        return LinearSRGBToACES(ACESToLinearSRGB(lightACES) * glassTransmission);
+    }
+
     void TraceShadowRay(in RayDesc ray, out shadowPayload payload) { 
         RayQuery<RAY_FLAG_NONE> q; 
         const uint INSTANCE_MASK_SHADOW = INSTANCE_MASK_OPAQUE_OR_ALPHA_TEST_PRIMARY | INSTANCE_MASK_ALPHA_BLEND_PRIMARY | INSTANCE_MASK_WATER; 
         
+       uint rayFlag = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_NON_OPAQUE; 
         
-        q.TraceRayInline(SceneBVH, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, INSTANCE_MASK_SHADOW, ray); 
+        q.TraceRayInline(SceneBVH, rayFlag, INSTANCE_MASK_SHADOW, ray); 
         
         float3 transmission = 1.0f.xxx; 
+        payload.glassTransmission = 1.0f.xxx;
         
         while (q.Proceed()) { 
             // We are processing a candidate triangle/object interaction
@@ -67,17 +75,17 @@
                         if (isCloud)
                             transmission *= saturate(1.0f - CLOUD_SHADOW_OPACITY);
                         else
-                            transmission *= lerp(surfaceInfo.color, 0.0, surfaceInfo.alpha);
+                            payload.glassTransmission *= saturate(ACESToLinearSRGB(surfaceInfo.color)) * (1.0f - surfaceInfo.alpha);
                     }
                     continue;
                 }
 
-                if (isCloud) { 
-                    // Simple cloud shadow approximation
-                    transmission *= saturate(1.0f - CLOUD_SHADOW_OPACITY); 
-                    continue; 
-                } 
-                
+              
+                if (hitInfo.materialType == MATERIAL_TYPE_OPAQUE && hitInfo.frontFacing) 
+                {
+                    q.CommitNonOpaqueTriangleHit(); 
+                }
+
                 if (hitInfo.materialType == MATERIAL_TYPE_ALPHA_TEST) { 
                     if (AlphaTestHitLogic(hitInfo)) { 
 
@@ -90,7 +98,6 @@
                     SurfaceInfo surfaceInfo = MaterialVanilla(hitInfo, geometryInfo, object);  
                     
                     // Get depth from shadow ray origin to water intersection point
-                    float3 waterExtinction = calcTransmittance(q.CandidateTriangleRayT(), getMediaExtinction(MEDIA_TYPE_WATER).rgb); 
                     float3 caustics = sampleCausticsTexture(ray.Origin + ray.Direction * q.CandidateTriangleRayT(), q.CandidateTriangleRayT());
                     transmission *= caustics; 
                     
@@ -99,9 +106,7 @@
             }
         } 
         
-        // FINAL SHADOW CHECK
-        // If the loop finished and committed an actual hit (an opaque object or passed alpha-test), 
-        // the beam is completely occluded. Otherwise, return the accumulated transmission.
+   
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
             payload.transmission = 0.0f.xxx;
             } else {
@@ -115,8 +120,9 @@
     // would just immediately self-occlude against the medium's own walls.
     void TraceSSSShadowRay(in RayDesc ray, in float3 sigmaT, out shadowPayload payload) {
         float3 transmission = 1.0f.xxx;
+        payload.glassTransmission = 1.0f.xxx;
         RayDesc segmentRay = ray;
-        const int kMaxSSSShadowSegments = 2;
+        const int kMaxSSSShadowSegments =1;
 
         [loop]
         for (int seg = 0; seg < kMaxSSSShadowSegments; seg++) {
@@ -137,7 +143,7 @@
                             if (isCloud)
                                 transmission *= saturate(1.0f - CLOUD_SHADOW_OPACITY);
                             else
-                                transmission *= GetAlphaBlendTransmissionTint(surfaceInfo.color);
+                                payload.glassTransmission *= GetAlphaBlendTransmissionTint(surfaceInfo.color);
                         }
                         continue;
                     }

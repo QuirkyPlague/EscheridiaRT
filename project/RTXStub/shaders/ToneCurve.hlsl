@@ -12,7 +12,7 @@ static const float DAY_FADE_END = 0.2;
 
 float getDayFade()
 {
-    return smoothstep(DAY_FADE_START, DAY_FADE_END, getDirectionToSun().y);
+    return smoothstep(DAY_FADE_START, DAY_FADE_END, getTrueDirectionToSun().y);
 }
 
 [numthreads(256, 1, 1)]
@@ -43,70 +43,54 @@ void ToneCurve(
         previousExposureEV = 0.0;
     }
 
-    // Use the configured percentile of weighted tile-average luminance. Sky
-    // tiles remain in the histogram, while terrain-dominated tiles have more votes.
+    float effectiveLogLuminance = log2(MIN_ADAPTATION_LUMINANCE);
+
+    // Blend the percentile-trimmed geometric mean with the full arithmetic mean.
     if (totalWeightedTiles > 0)
     {
         uint percentileTarget = max(
             1u,
             (uint)ceil((float)totalWeightedTiles * saturate(EXPOSURE_PERCENTILE)));
         uint cumulativeTiles = 0;
-        uint exposureBin = HISTOGRAM_FIRST_BIN;
+        float weightedLogLuminance = 0.0;
+        float weightedLuminance = 0.0;
 
         for (uint bin = HISTOGRAM_FIRST_BIN;
              bin < HISTOGRAM_FIRST_BIN + HISTOGRAM_BIN_COUNT;
              ++bin)
         {
-            cumulativeTiles += outputBufferToneMappingHistogram[uint2(bin, 0)];
-            if (cumulativeTiles >= percentileTarget)
-            {
-                exposureBin = bin;
-                break;
-            }
+            uint binTiles = outputBufferToneMappingHistogram[uint2(bin, 0)];
+            uint includedTiles = min(binTiles, percentileTarget - cumulativeTiles);
+            float binLogLuminance = AUTO_EXPOSURE_MIN +
+                ((bin - HISTOGRAM_FIRST_BIN + 0.5) / (float)HISTOGRAM_BIN_COUNT) *
+                (AUTO_EXPOSURE_MAX - AUTO_EXPOSURE_MIN);
+            weightedLogLuminance += binLogLuminance * float(includedTiles);
+            weightedLuminance += exp2(binLogLuminance) * float(binTiles);
+            cumulativeTiles += includedTiles;
         }
 
-        float measuredLogLuminance = AUTO_EXPOSURE_MIN +
-            ((exposureBin - HISTOGRAM_FIRST_BIN + 0.5) / (float)HISTOGRAM_BIN_COUNT) *
-            (AUTO_EXPOSURE_MAX - AUTO_EXPOSURE_MIN);
-
-        // Adaptation luminance floor: prevents the eye/camera from boosting pitch-black
-        // cave walls or unlit nights into mid-gray.
-        float effectiveLogLuminance = max(measuredLogLuminance, log2(MIN_ADAPTATION_LUMINANCE));
-
-        float targetLogLuminance = log2(TARGET_EXPOSURE_EV);
-
-        // Dynamic exposure bounds based on sun elevation:
-        // During the day, allow high exposure (+5 EV) so shaded spots adapt and sunlight looks dazzling.
-        // At night, clamp to EXPOSURE_MAX_NIGHT (+0.5 EV) so night stays authentic and dark.
-        float sunFade = getDayFade();
-        float dynamicMaxEV = (inEnd || inNether) ? EXPOSURE_MAX : lerp(EXPOSURE_MAX_NIGHT, EXPOSURE_MAX_DAY, sunFade);
-
-        float targetExposureEV = clamp(
-            targetLogLuminance - effectiveLogLuminance,
-            EXPOSURE_MIN,
-            dynamicMaxEV);
-
+        float trimmedLogLuminance = weightedLogLuminance / float(cumulativeTiles);
+        float averageLogLuminance = log2(weightedLuminance / float(totalWeightedTiles));
+        float measuredLogLuminance = lerp(
+            trimmedLogLuminance, averageLogLuminance, saturate(EXPOSURE_HIGHLIGHT_METERING));
+        effectiveLogLuminance = max(measuredLogLuminance, effectiveLogLuminance);
         outputBufferToneCurve[uint2(4, 0)] = measuredLogLuminance;
-        float adaptSpeed = (targetExposureEV < previousExposureEV) ? 0.025 : 0.04;
-        outputBufferToneCurve[uint2(3, 0)] =
-            lerp(previousExposureEV, targetExposureEV, adaptSpeed);
     }
-    else
-    {
-        // When all tiles are pitch black, smoothly settle at the minimum adaptation target
-        // rather than staying indefinitely at an old daytime exposure.
-        float sunFade = getDayFade();
-        float dynamicMaxEV = (inEnd || inNether) ? EXPOSURE_MAX : lerp(EXPOSURE_MAX_NIGHT, EXPOSURE_MAX_DAY, sunFade);
-        float targetLogLuminance = log2(TARGET_EXPOSURE_EV);
-        float floorLogLuminance = log2(MIN_ADAPTATION_LUMINANCE);
-        float targetExposureEV = clamp(
-            targetLogLuminance - floorLogLuminance,
-            EXPOSURE_MIN,
-            dynamicMaxEV);
 
-        outputBufferToneCurve[uint2(3, 0)] =
-            lerp(previousExposureEV, targetExposureEV, 0.05);
-    }
+    float sunFade = getDayFade();
+    float dynamicMaxEV = (inEnd || inNether) ? EXPOSURE_MAX : lerp(EXPOSURE_MAX_NIGHT, EXPOSURE_MAX_DAY, sunFade);
+    float targetExposureEV = clamp(
+        log2(TARGET_EXPOSURE_EV) + EXPOSURE_COMPENSATION_EV - effectiveLogLuminance,
+        EXPOSURE_MIN,
+        dynamicMaxEV);
+
+    // ResolveLightMeasurement stores a smoothed FPS; use 60 Hz until it is valid.
+    float fps = readAverageFps();
+    float deltaTime = (isfinite(fps) && fps > 0.0) ? 1.0 / fps : 1.0 / 60.0;
+    float adaptationTime = (targetExposureEV < previousExposureEV)
+        ? EXPOSURE_ADAPT_BRIGHT_SECONDS : EXPOSURE_ADAPT_DARK_SECONDS;
+    float blend = 1.0 - exp(-deltaTime / adaptationTime);
+    outputBufferToneCurve[uint2(3, 0)] = lerp(previousExposureEV, targetExposureEV, blend);
 
     // Clear bins per frame so temporal data can contribute
     for (uint clearBin = HISTOGRAM_FIRST_BIN;

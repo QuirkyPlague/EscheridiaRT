@@ -414,76 +414,42 @@
         return F_ms * (energyLossV * energyLossL) / denominator;
     }
 
+    // Karis' analytic fit of the split-sum specular directional albedo: F0 * A + B
+    float3 SpecularDirectionalAlbedo(float3 F0, float perceptualRoughness, float NdotV)
+    {
+        const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+        const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+        float4 r = perceptualRoughness * c0 + c1;
+        float a004 = min(r.x * r.x, exp2(-9.28 * saturate(NdotV))) * r.x + r.y;
+        float2 AB = float2(-1.04, 1.04) * a004 + r.zw;
+        return saturate(F0 * AB.x + AB.y);
+    }
+
     float3 specularBRDFGGX(float3 N, float3 L, float3 V, float3 F0, float3 H, float roughness,float specularProbability) 
     {
         
-        float NdotL = max(dot(N, L), 0.0001); 
+        float rawNdotL = dot(N, L);
+        float NdotL = max(rawNdotL, 0.0001); 
         float NdotV = max(dot(N, V), 0.0001); 
         float NdotH = max(dot(N, H), 0.0001);
         float VdotH = max(dot(V, H), 0.0001); 
-        float LdotH = max(dot(L,H), 0.001);
 
-        float3 F = fresnelSchlick(VdotH, F0); 
-        float D = D_GGX(NdotH, roughness * roughness);
-        float G = G_Smith(NdotV, NdotL, roughness); 
-
-        if (NdotL <= 0.0 || NdotV <= 0.0)
+        if (rawNdotL <= 0.0 || dot(N, V) <= 0.0)
         {
             return float3(0.0, 0.0, 0.0);
         }
 
-        float3 singleScatterBRDF = (F * D * G) / (4.0 * NdotV * NdotL);
+        float3 F = fresnelSchlick(VdotH, F0); 
 
-        float3 multipleScatterBRDF =KullaContyMultipleScattering(NdotV, NdotL, roughness, F0);
+        // With VNDF sampling, BRDF * NdotL / pdf reduces to F * G2 / G1(V); with separable Smith that is F * G1(L)
+        float3 singleScatterWeight = F * G1_SmithGGX(NdotL, roughness);
 
-        float3 combinedBRDF = singleScatterBRDF + multipleScatterBRDF;
+        float3 multipleScatterBRDF = KullaContyMultipleScattering(NdotV, NdotL, roughness, F0);
+        float pdf_r = max(PDF_GGX_Reflection(NdotV, NdotH, VdotH, roughness), 1e-6); 
+        float3 multipleScatterWeight = (multipleScatterBRDF * NdotL) / pdf_r;
 
-        float pdf_r = PDF_GGX_Reflection(NdotV, NdotH, VdotH, roughness); 
-        float combinedPdf = max(pdf_r, 1e-6); 
-
-        float3 thp = (combinedBRDF * NdotL) / (combinedPdf * specularProbability);
-        return thp;
+        return (singleScatterWeight + multipleScatterWeight) / specularProbability;
     }
-
-    float3 refractionBRDF(float3 N, float3 L, float3 V, float3 F0, float roughness, float specularProbability)
-    {
-        // Placeholder implementation for refraction BRDF
-        return float3(0, 0, 0);
-    }
-
-    // General thesis from https://jo.dreggn.org/home/2017_normalmap.pdf 
-    // Unused and likely incomplete
-    float G1_TangentFacet(float3 wi,float3 wm,float3 wg,float3 wp,float3 wt)
-    {
-        float H = step(0.0, dot(wi, wm));
-        float pDotG = max(dot(wp, wg), 1e-5);
-        float tangentLength = sqrt(max(1.0 - pDotG * pDotG, 0.0));
-        float ap = max(dot(wi, wp), 0.0) / pDotG;
-        float at = max(dot(wi, wt), 0.0) / max(tangentLength, 1e-5);
-        float projectedArea = ap + at;
-        float visibility =min(1.0,max(dot(wi, wg), 0.0) / max(projectedArea, 1e-5));
-        return H * visibility;
-    }
-
-    // Also from https://jo.dreggn.org/home/2017_normalmap.pdf 
-    float3 EvaluateFacetBRDF(float3 wi,float3 wo,float3 wm,float3 F0,float roughness)
-    {
-        float NoL = max(dot(wm, wi), 0.0001);
-        float NoV = max(dot(wm, wo), 0.0001);
-
-        float3 H = safeNormalize(wi + wo, wm);
-
-        float NoH = max(dot(wm, H), 0.0001);
-        float VoH = max(dot(wo, H), 0.0001);
-
-        float3 F = fresnelSchlick(VoH, F0);
-        float D = D_GGX(NoH, roughness);
-        float G = G_Smith(NoV, NoL, roughness);
-
-        return (F * D * G) /
-        max(4.0 * NoV * NoL, 1e-6);
-    }
-
 
     void BuildOrthonormalBasis(float3 N, out float3 T, out float3 B) {
         N = safeNormalize(N, float3(0, 1, 0));

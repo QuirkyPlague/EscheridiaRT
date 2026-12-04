@@ -1,5 +1,6 @@
 #include "Include/Generated/Signature.hlsl"
 #include "Include/RayReconstruction.hlsl"
+#include "Include/tonemapping.hlsl"
 
 [numthreads(16, 16, 1)]
 void SpecularFireflyFilter(
@@ -65,13 +66,13 @@ void SpecularFireflyFilter(
             if (!all(isfinite(sampleColor)))
                 continue;
 
-            float sampleLuminance = dot(max(sampleColor, 0.0), float3(0.2126, 0.7152, 0.0722));
+            float sampleLuminance = max(luminanceACES(sampleColor), 0.0);
             neighborLuminances[neighborCount++] = sampleLuminance;
             neighborMaximum = max(neighborMaximum, sampleLuminance);
         }
     }
 
-    float centerLuminance = dot(max(center.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+    float centerLuminance = max(luminanceACES(center.rgb), 0.0);
     if (neighborCount >= 4 && centerLuminance > 0.0)
     {
         // Median and median absolute deviation are robust against other bright

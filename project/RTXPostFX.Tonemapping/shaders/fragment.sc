@@ -76,6 +76,11 @@ SAMPLER2D_AUTOREG(s_gBloomBuffer);
 SAMPLER2D_AUTOREG(s_gRasterizedInput);
 SAMPLER2D_AUTOREG(s_gToneCurve);// LUT from histogram based tonemapper
 
+float outputDither(vec2 pixelCoord){
+    float noise=fract(52.9829189*fract(dot(pixelCoord,vec2(0.06711056,0.00583715))));
+    return (noise-0.5)*(OUTPUT_DITHER_STRENGTH/255.0);
+}
+
 void Frag(FragmentInput fragInput,inout FragmentOutput fragOutput){
     const mat3 matrix_rec709_to_xyz=transpose(mat3(.412390917540,.357584357262,.180480793118,.212639078498,.715168714523,.072192311287,.019330825657,.119194783270,.950532138348));
     const mat3 matrix_xyz_to_p3d65=transpose(mat3(2.49349691194,-.931383617919,-.402710784451,-.829488969562,1.76266406032,.023624685842,.035845830244,-.076172389268,.956884524008));
@@ -120,17 +125,23 @@ void Frag(FragmentInput fragInput,inout FragmentOutput fragOutput){
     1.-PURKINJE_DESATURATION*darkAdapt);
    
     
-    #if DISABLE_RASTER_OBJECTS==1
-    #if !WHITE_FURNACE
-    hdr=tonemapAgX(hdr);
+    #if DISABLE_RASTER_OBJECTS!=1 || !WHITE_FURNACE
+    #if TONEMAP_MODE==0
+    hdr=tonemapAgX(ACESToLinearSRGB(hdr));
+    #elif TONEMAP_MODE==1
+    hdr=ACEScgToDisplaySRGB(ACESApplyContrast(ACESToACEScg(hdr)));
+    #else
+    #error Invalid TONEMAP_MODE
+    #endif
     hdr=LinearToSrgb(hdr);
     #endif
-    #else
-    hdr=tonemapAgX(hdr);
-    hdr=LinearToSrgb(hdr);
+    #if DISABLE_RASTER_OBJECTS!=1
     hdr=mix(hdr,raster.rgb,raster.a);
     #endif
 
+    #if DISABLE_RASTER_OBJECTS!=1 || !WHITE_FURNACE
+    hdr+=outputDither(floor(fragInput.texcoord0*ScreenSize.xy));
+    #endif
     vec3 outputColorSRGB=hdr;
     fragOutput.Color0.rgb=outputColorSRGB;
 }

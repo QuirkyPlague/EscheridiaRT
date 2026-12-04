@@ -7,13 +7,13 @@
 // 1 = EON
 // 2 = Hammon diffuse
 
-#define DIFFUSE_METHOD 0
+#define DIFFUSE_METHOD 1
 
 #define USE_SPECTRAL 0
 
 #define DO_SAMPLE_LIMITS 0
 #define MAX_ACCUMULATED_SAMPLES 256
-#define MAX_BOUNCES 6
+#define MAX_BOUNCES 4
 
 // White furnace test
 #define WHITE_FURNACE 0
@@ -37,15 +37,36 @@
 // IT IS HIGHLY RECOMMENDED YOU USE Rec 2020 OR Display P3 IF HDR IS ENABLED
 #define COLOR_SPACE 2
 
+// 0 = AgX, 1 = ACES 1.3-style SDR output
+#ifndef TONEMAP_MODE
+#define TONEMAP_MODE 1
+#endif
+
+// Artistic peak-channel ACES contrast around middle gray: 1.0 disables the grade; lower values compress the range.
+// Must be positive.
+#ifndef ACES_CONTRAST
+#define ACES_CONTRAST 0.75
+#endif
+
+// Softly compress saturated ACES display colors toward gray instead of clipping each channel.
+#ifndef ACES_DISPLAY_GAMUT_COMPRESSION
+#define ACES_DISPLAY_GAMUT_COMPRESSION 1
+#endif
+
+// Display-space dither strength for 8-bit output. 0 disables it.
+#ifndef OUTPUT_DITHER_STRENGTH
+#define OUTPUT_DITHER_STRENGTH 1.0
+#endif
+
 // This disables objects that are not raytraced (sign text, particles stars). This will disable the menu panorama 
 // Use this if you want those to not appear in front of DOF for renders
 #define DISABLE_RASTER_OBJECTS 0
 
 // Lighting Parameters
-#define SUN_AZIMUTH               (0.741)                   // Vanilla: 0.0
+#define SUN_AZIMUTH                (0.2)                   // Vanilla: 0.0
 
 // The sun's zenith angle in radians
-#define SUN_ZENITH                (PI / 4)                   // Vanilla: 0.0, BetterRTX: PI / 4
+#define SUN_ZENITH                (0.78)                   // Vanilla: 0.0, BetterRTX: PI / 4
 
 
 #define CHROMATIC_ABERRATION_INTENSITY 0.01
@@ -81,7 +102,7 @@
 #define SUN_DISC_EDGE_SOFTNESS 0.08f
 #define SUN_DISC_LIMB_DARKENING 0.6f
 #define SUN_DISC_INTENSITY 25.0f
-#define SUN_INTENSITY 13.4
+#define SUN_INTENSITY 13.1
 #define RAIN_SUN_INTENSITY_MULTIPLIER 0.045
 #define RAIN_BLOOM_BOOST 1.6
 #define COMPUTE_BLOOM_STRENGTH 0.175f
@@ -94,9 +115,9 @@
 
 #define POINT_LIGHT_SHADOW_SAMPLES 1
 #define POINT_LIGHT_SHADOW_RADIUS 0.0325
-#define EMISSION_STENGTH  5.5
+#define EMISSION_STENGTH  3.5
 
-#define POINT_LIGHT_INTENSITY 105.0
+#define POINT_LIGHT_INTENSITY 50.0
 // Integer distances in blocks: inverse-square falloff is unchanged until the fade starts.
 #define POINT_LIGHT_FADE_START 32
 #define POINT_LIGHT_FADE_END 64
@@ -131,9 +152,9 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define RAIN_NORMAL_REDUCTION 0.45
 
 //Sun colors alpha stores intensity
-#define DAY_SUN_COLOR float4(1.0,0.7925,0.475, 1.08)
-#define NOON_SUN_COLOR float4(1.0,0.95,0.75, 1.05)
-#define SUNRISE_SUN_COLOR float4(1.0,0.4737,0.175, 1.15)
+#define DAY_SUN_COLOR float4(1.0,0.95,0.925, 1.05)
+#define NOON_SUN_COLOR float4(1.0,0.95,0.925, 1.0)
+#define SUNRISE_SUN_COLOR float4(1.0,0.95,0.925, 1.05)
 #define MOON_COLOR float4(0.0624, 0.1196, 0.2745, 0.46)
 
 // End dimension settings
@@ -183,10 +204,27 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 // Set to 1 to disable indirect fog scattering (fog bounces), keeping only direct fog scattering
 #define DISABLE_INDIRECT_FOG_SCATTERING 0
 
+// Set to 1 to disable all path traced fog except water (underwater fog remains enabled)
+#define DISABLE_PATH_TRACED_FOG_EXCEPT_WATER 0
+
+// DLSS Ray Reconstruction Tuning
+
+#define RR_MIRROR_ROUGHNESS        0.1f   // Surfaces smoother than this are tracked as mirror-like (0.0-1.0)
+#define RR_MIRROR_MIN_SHARE         0.5f   // Minimum fraction of surface albedo that must be specular (0.0-1.0)
+#define RR_MAX_MIRROR_VERTICES      3u     // Maximum depth of mirror-chain tracking (1-6 recommended)
+
 //sky intensity multipliers
 #define RAYLEIGH_MULT                  1.0 //brightness of the sky
 #define SKY_MIE_SCATTERING_STRENGTH    0.15   // atmospheric Mie brightness multiplier
 #define SKY_MIE_FORWARD_G              0.82  // higher values make the Mie lobe more forward-scattering
+
+// 0 = existing heuristic, 1 = experimental LUT-free multiple scattering.
+#ifndef SKY_MULTISCATTER_MODE
+#define SKY_MULTISCATTER_MODE 1
+#endif
+
+// Artistic multiplier for moonlight scattered through the experimental atmosphere.
+#define MOON_SKY_SCATTERING_BOOST 4.0
 
 #define NIGHT_INTENSITY                0.02 //brightness of the night sky
 #define NIGHT_INDIRECT_INTENSITY       0.35  //brightness of the night sky light without affecting actual intensity
@@ -243,18 +281,18 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define WAVE_OCTAVE_MIX_WEIGHT                              (0.326)
 #define WAVE_PULL                                           (0.34235)
 
-#define WAVE_STEEPNESS 0.04
-#define WAVE_HEIGHT  0.065
-#define WAVE_BASE_WAVELENGTH 6.8f
-#define WAVE_COUNT 9
+#define WAVE_STEEPNESS 0.08
+#define WAVE_HEIGHT  0.035
+#define WAVE_BASE_WAVELENGTH 4.8f
+#define WAVE_COUNT 8
 
 // Gerstner Micro Wave Details (Inter-octave ripples and high-frequency capillary texture)
 #define ENABLE_MICRO_WAVES          1       // 1 = Enable micro wave details between octaves, 0 = base octaves only
 #define WAVE_MICRO_WAVES_PER_OCTAVE 2       // Number of intermediate micro waves between each octave (1 or 2)
-#define WAVE_MICRO_AMPLITUDE_MULT   0.15f   // Amplitude scale of micro waves relative to parent octave
-#define WAVE_MICRO_FREQUENCY_MULT   1.95f   // Frequency multiplier for the in-between micro waves
+#define WAVE_MICRO_AMPLITUDE_MULT   0.25f   // Amplitude scale of micro waves relative to parent octave
+#define WAVE_MICRO_FREQUENCY_MULT   2.55f   // Frequency multiplier for the in-between micro waves
 #define WAVE_MICRO_STEEPNESS        0.015f   // Sharpness / steepness factor for micro wave crests
-#define WAVE_MICRO_CHOP_ANGLE       23.15f   // Directional cross-angle offset (radians) creating 2D surface chop
+#define WAVE_MICRO_CHOP_ANGLE       65.15f   // Directional cross-angle offset (radians) creating 2D surface chop
 #define WAVE_MICRO_SPEED_MULT       1.20f   // Capillary phase velocity multiplier
 
 // Water Parallax (POM)
@@ -262,7 +300,8 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define WATER_PARALLAX_STEPS 6
 #define WATER_PARALLAX_MAX_DIST 24.5f
 
-
+// if disabled, only the primary ray will get normals
+#define NORMALS_IN_REFLECTION 1
 
 #define AGX_MIN_EV -17.645
 #define AGX_MAX_EV 5.0
@@ -271,16 +310,28 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define AUTO_EXPOSURE_MAX 6.0
 
 #define EXPOSURE_MIN -1.6
-#define EXPOSURE_MAX 5.5
-#define EXPOSURE_MAX_DAY 5.5
-#define EXPOSURE_MAX_NIGHT 4.0
+#define EXPOSURE_MAX 6.0
+#define EXPOSURE_MAX_DAY 6.0
+#define EXPOSURE_MAX_NIGHT 6.0
 
+// Target scene-linear gray and additional exposure in stops, for both tonemappers.
 #define TARGET_EXPOSURE_EV 0.18
-#define EXPOSURE_PERCENTILE 0.65
+#define EXPOSURE_COMPENSATION_EV 0.55
+
+// Fraction of histogram tiles included, from darkest to brightest.
+#define EXPOSURE_PERCENTILE 0.75
+
+// Blend toward the full arithmetic mean to make bright areas affect exposure more.
+// 0 restores percentile-only metering; 1 uses the full mean.
+#define EXPOSURE_HIGHLIGHT_METERING 0.55
 
 // Minimum scene luminance that auto-exposure will adapt down to.
-// Keeps naturally dark areas (caves, unlit nights) dark instead of boosting black into mid-gray.
-#define MIN_ADAPTATION_LUMINANCE 0.045
+// Raise to keep dark scenes darker; lower to allow more adaptation. Must be positive.
+#define MIN_ADAPTATION_LUMINANCE 0.005
+
+// Exposure adaptation time constants in seconds. Both must be positive.
+#define EXPOSURE_ADAPT_BRIGHT_SECONDS 0.5
+#define EXPOSURE_ADAPT_DARK_SECONDS 0.8
 
 // Center-weighted metering bias: increases the importance of tiles near the screen center (player gaze).
 #define CENTER_METERING_STRENGTH 4.0
@@ -299,16 +350,53 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 // Glossy and diffuse bounces see the mean of the star field and no moon disc (the moon still lights
 // them through its direct light sample). Removes the glitter of metals and rough surfaces at night;
 // mirror-like surfaces keep every star. 0 = stars and moon on every bounce, as before.
-#define PREFILTER_SKY_ON_ROUGH_BOUNCES 0
+#define PREFILTER_SKY_ON_ROUGH_BOUNCES 1
 
 // DLSS Ray Reconstruction through the RTXBoost mod (see RR-SUPPORT.md).
 // Only active while RTXBoost has RR turned on, otherwise the pack renders as usual.
 // 0 removes the RR code from the build entirely.
 #define ENABLE_RAY_RECONSTRUCTION 1
 
+// Experiment with blue-noise diffuse directions at every bounce while RR is active.
+// 0 restores PCG sampling for comparison.
+#ifndef RR_BLUE_NOISE_DIFFUSE
+#define RR_BLUE_NOISE_DIFFUSE 1
+#endif
+// Blue-noise specular directions and selected fog samples in RR mode.
+#ifndef RR_BLUE_NOISE_SPECULAR
+#define RR_BLUE_NOISE_SPECULAR 1
+#endif
+#ifndef RR_BLUE_NOISE_FOG
+#define RR_BLUE_NOISE_FOG 1
+#endif
+
+// Blue noise for the sun-disk and point-light shadow jitter (soft shadow penumbra) while RR is active.
+#ifndef RR_BLUE_NOISE_SUN
+#define RR_BLUE_NOISE_SUN 1
+#endif
+
+// Comparison test: with RR active, the left half of the screen uses the blue-noise options above and
+// the right half uses PCG. 0 = blue noise across the whole screen.
+#ifndef RR_BLUE_NOISE_SPLIT_TEST
+#define RR_BLUE_NOISE_SPLIT_TEST 0
+#endif
+
+// Specular vs diffuse lobe probability. 0 = Fresnel at the sampled half vector (exact Fresnel for the
+// chosen microfacet). 1 = view-dependent specular directional albedo (Karis fit), which is independent of
+// the sampled microfacet and keeps the diffuse weight 1/(1-p) from swinging at grazing angles.
+#ifndef SPECULAR_PROBABILITY_MODE
+#define SPECULAR_PROBABILITY_MODE 0
+#endif
+
+// Secondary bounces: minimum roughness as a fraction of the previous lobe's roughness (diffuse = 1).
+// Cuts glossy-to-glossy fireflies. 0 = off.
+#ifndef ROUGHNESS_REGULARIZATION
+#define ROUGHNESS_REGULARIZATION 0.5
+#endif
+
 // Water and glass: RR's albedo guide describes what is seen through the surface (one extra
-// ray per water / glass pixel in RR mode). 0 = the surface's own colour, as before.
-#define RR_TRANSPARENT_GUIDES 1
+// ray per water / glass pixelin RR mode). 0 = the surface's own colour, as before.
+#define RR_TRANSPARENT_GUIDES 0
 
 // Use background surface depth and motion for primary fog-scattered rays in RR mode.
 #define RR_FOG_BACKGROUND_MOTION 1
@@ -324,7 +412,7 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 
 // Glossy surfaces in RR mode: the specular hit distance follows mirror-like bounces up to the first
 // rough surface instead of ending after the first bounce.
-#define RR_SPEC_CHAIN_HITDIST 1
+#define RR_SPEC_CHAIN_HITDIST 0
 
 // RR's specular albedo guide includes the multiple-scattering energy brdf.hlsl adds to rough specular.
 // 0 = single scattering only.

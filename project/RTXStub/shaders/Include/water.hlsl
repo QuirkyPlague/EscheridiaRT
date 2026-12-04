@@ -4,6 +4,14 @@
     #include "settings.hlsl"
     #include "Util.hlsl"
 
+    float GlassInterfaceEta(bool frontFacing, bool surroundingWater, float waterIOR)
+    {
+        float surroundingIOR = 1.0f;
+        #if UNDERWATER_GLASS_MEDIUM
+            if (surroundingWater) surroundingIOR = waterIOR;
+        #endif
+        return frontFacing ? surroundingIOR / 1.5f : 1.5f / surroundingIOR;
+    }
 
     float3 sampleCausticsTexture(float3 pos, float hitDist)
     {

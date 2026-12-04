@@ -59,6 +59,7 @@
 #include "Generated/Signature.hlsl"
 #include "Util.hlsl"
 #include "settings.hlsl"
+#include "tonemapping.hlsl"
 
 static const float kRRMarker = 1729.0f; // exact in fp16 (< 2048)
 static const float kRRAck = 1741.0f;
@@ -72,12 +73,15 @@ static const float kRRFar = 65504.0f;    // largest fp16: "no surface" depth and
 
 // Mirror-like lobes. Below this perceptual roughness a surface shows a sharp image of what it reflects
 // or lets through, and RR only keeps that image sharp when it knows about it.
-static const float kRRMirrorRoughness = 0.1f;
+// Tunable from settings.hlsl: RR_MIRROR_ROUGHNESS
+static const float kRRMirrorRoughness = RR_MIRROR_ROUGHNESS;
 // An opaque surface counts as a mirror only where its reflection carries at least this share of its
 // albedo: metals, not polished stone with a 4 % reflection over a coloured base.
-static const float kRRMirrorMinShare = 0.5f;
+// Tunable from settings.hlsl: RR_MIRROR_MIN_SHARE
+static const float kRRMirrorMinShare = RR_MIRROR_MIN_SHARE;
 // Mirror vertices followed in a row (a mirror seen in a mirror, a pool seen in polished metal).
-static const uint kRRMaxMirrorVertices = 3u;
+// Tunable from settings.hlsl: RR_MAX_MIRROR_VERTICES
+static const uint kRRMaxMirrorVertices = RR_MAX_MIRROR_VERTICES;
 
 // ---- sizes and layouts ------------------------------------------------------------------
 // DLSS (or DLAA) is the upscaler. At render size = display size only RTXBoost's ack tells
@@ -289,7 +293,7 @@ float4 rrPackGuide(float3 normal, float roughness, float3 diffuseAlbedo, float3 
     uint r = rrQuantize(roughness, 128u);
     float3 d = sqrt(saturate(diffuseAlbedo));
     uint dr = rrQuantize(d.r, 256u), dg = rrQuantize(d.g, 256u), db = rrQuantize(d.b, 256u);
-    uint sl = rrQuantize(sqrt(saturate(dot(specularAlbedo, float3(0.2126f, 0.7152f, 0.0722f)))), 128u);
+    uint sl = rrQuantize(sqrt(saturate(luminanceACES(specularAlbedo))), 128u);
     return float4(
         rrEncode(ox * 16u + (r >> 3)),
         rrEncode((oy * 8u + (r & 7u)) * 2u + (dg & 1u)),
@@ -332,6 +336,17 @@ static float3 g_rrDiffuseNormal = float3(0, 1, 0);     // shading normal, facing
 static float3 g_rrDiffuseGeomNormal = float3(0, 1, 0);
 static float g_rrDiffuseHitDistance = -1.0f;          // < 0: no diffuse bounce off that surface (yet)
 static bool g_rrDiffuseNext = false;                   // the last vertex was that surface, diffuse lobe
+
+// Whether this pixel draws its blue-noise samples. With RR_BLUE_NOISE_SPLIT_TEST the left half of the
+// screen uses blue noise and the right half PCG, for a side-by-side comparison.
+bool rrBlueNoiseActive()
+{
+#if RR_BLUE_NOISE_SPLIT_TEST
+    return g_rrActive && float(g_rrPixel.x) < g_view.renderResolution.x * 0.5f;
+#else
+    return g_rrActive;
+#endif
+}
 
 // Ray generation, before RenderRay.
 void rrBeginPixel(uint2 pixel)
@@ -560,7 +575,7 @@ struct RRMirrorLobe
 // Relative index of refraction across water or glass, as RenderVanilla uses it.
 float rrInterfaceEta(bool isWater, bool frontFacing, bool inWater, float waterIOR)
 {
-    return isWater ? (inWater ? waterIOR : 1.0f / waterIOR) : (frontFacing ? 1.0f / 1.5f : 1.5f);
+    return isWater ? (inWater ? waterIOR : 1.0f / waterIOR) : GlassInterfaceEta(frontFacing, inWater, waterIOR);
 }
 
 // The dominant lobe of a surface, if it is a mirror-like one: a reflection, or the refraction into
@@ -586,7 +601,7 @@ bool rrMirrorLobe(uint materialType, SurfaceInfo surface, float3 N, float3 V, fl
         float3 diffuse = surface.color * (1.0f - surface.metalness);
         lobe.weight = specular;
         lobe.otherDiffuse = diffuse;
-        return luminance(specular) >= kRRMirrorMinShare * luminance(specular + diffuse);
+        return luminanceACES(specular) >= kRRMirrorMinShare * luminanceACES(specular + diffuse);
     }
 
     // Water and glass split the light three ways, as RenderVanilla does: reflection F, transmission
@@ -649,6 +664,7 @@ RRChainHit rrLoadChainHit(HitInfo hit, float3 direction, bool inWater)
     float3 V = -direction;
     h.ng = dot(geometry.geometryNormal, V) < 0.0f ? -geometry.geometryNormal : geometry.geometryNormal;
     h.N = FixShadingNormal(h.ng, dot(h.surface.normal, V) < 0.0f ? -h.surface.normal : h.surface.normal);
+    h.N = getBentNormal(h.ng, h.N, direction);
     h.eta = rrInterfaceEta(hit.materialType == MATERIAL_TYPE_WATER, hit.frontFacing, inWater, waterIOR);
     return h;
 }
@@ -741,7 +757,7 @@ void rrFinishDiffuseHitDistance(uint2 pixel)
 {
 #if ENABLE_RAY_RECONSTRUCTION && RR_DIFFUSE_HITDIST
     [branch] if (!g_rrActive || !g_rrSurface || g_rrDiffuseHitDistance >= 0.0f) return;
-    if (luminance(g_rrDiffuseAlbedo) < 1e-3f)
+    if (luminanceACES(g_rrDiffuseAlbedo) < 1e-3f)
     {
         g_rrDiffuseHitDistance = kRRFar;
         return;
@@ -833,6 +849,7 @@ void rrWriteTransparentPrimaryGuide(float3 position, float3 ng, float3 N, float3
                 behindPosition = hitSurface.position;
                 behindNg = dot(hitGeometry.geometryNormal, ray.Direction) > 0.0f ? -hitGeometry.geometryNormal : hitGeometry.geometryNormal;
                 behindN = FixShadingNormal(behindNg, dot(hitSurface.normal, ray.Direction) > 0.0f ? -hitSurface.normal : hitSurface.normal);
+                behindN = getBentNormal(behindNg, behindN, ray.Direction);
                 break;
             }
             if (hit.materialType != MATERIAL_TYPE_WATER) tint *= GetAlphaBlendTransmissionTint(hitSurface.color);
@@ -848,11 +865,11 @@ void rrWriteTransparentPrimaryGuide(float3 position, float3 ng, float3 N, float3
     g_rrNormal = N;
     g_rrRoughness = saturate(roughness);
     float3 ownDiffuse = opacity * surfaceColor;
-    float3 behindDiffuse = (1.0f - opacity) * tint * radianceScale * behindAlbedo;
+    float3 behindDiffuse = (1.0f - opacity) * radianceScale * ApplyGlassTransmission(behindAlbedo, tint);
     g_rrDiffuseAlbedo = saturate((1.0f - F) * (ownDiffuse + behindDiffuse));
     g_rrSpecularAlbedo = saturate(F).xxx;
     // The diffuse hit distance belongs to whichever of the two carries more of the diffuse guide.
-    if (behindFound && luminance(behindDiffuse) > luminance(ownDiffuse)) rrSetDiffuseSurface(behindPosition, behindN, behindNg);
+    if (behindFound && luminanceACES(behindDiffuse) > luminanceACES(ownDiffuse)) rrSetDiffuseSurface(behindPosition, behindN, behindNg);
 #endif
 }
 #endif // RR_TRANSPARENT_GUIDES
