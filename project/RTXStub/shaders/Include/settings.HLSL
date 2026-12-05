@@ -15,6 +15,16 @@
 #define MAX_ACCUMULATED_SAMPLES 256
 #define MAX_BOUNCES 4
 
+// Maximum medium segments per subsurface entry, independent of surface bounces.
+#ifndef MAX_SSS_STEPS
+#define MAX_SSS_STEPS 2
+#endif
+
+// Disable random-walk subsurface transport; the RR approximation remains separate.
+#ifndef DISABLE_SSS_RANDOM_WALK
+#define DISABLE_SSS_RANDOM_WALK 1
+#endif
+
 // White furnace test
 #define WHITE_FURNACE 0
 
@@ -45,7 +55,7 @@
 // Artistic peak-channel ACES contrast around middle gray: 1.0 disables the grade; lower values compress the range.
 // Must be positive.
 #ifndef ACES_CONTRAST
-#define ACES_CONTRAST 0.75
+#define ACES_CONTRAST 0.85
 #endif
 
 // Softly compress saturated ACES display colors toward gray instead of clipping each channel.
@@ -99,10 +109,14 @@
 // Recommended to reduce sunlight intensity if increased
 #define SUN_RADIUS   0.00465f * 2.5
 #define SUN_DISC_RADIUS 0.00465f * 2.5
+// Experimental finite-sun visibility against the analytic atmosphere's ground.
+#ifndef SUN_DISC_GROUND_VISIBILITY
+#define SUN_DISC_GROUND_VISIBILITY 0
+#endif
 #define SUN_DISC_EDGE_SOFTNESS 0.08f
 #define SUN_DISC_LIMB_DARKENING 0.6f
 #define SUN_DISC_INTENSITY 25.0f
-#define SUN_INTENSITY 13.1
+#define SUN_INTENSITY 11.5
 #define RAIN_SUN_INTENSITY_MULTIPLIER 0.045
 #define RAIN_BLOOM_BOOST 1.6
 #define COMPUTE_BLOOM_STRENGTH 0.175f
@@ -145,7 +159,7 @@
 // 1 = accurate (The correct shading model but slower)
 #define USE_ACCURATE_DIFFUSE_BRDF 1
 static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
-#define VL_FOG_STEPS 16
+#define VL_FOG_STEPS 6
 #define MAX_FOG_DISTANCE  128
 
 #define DO_RAIN_WETNESS 1
@@ -156,6 +170,12 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define NOON_SUN_COLOR float4(1.0,0.95,0.925, 1.0)
 #define SUNRISE_SUN_COLOR float4(1.0,0.95,0.925, 1.05)
 #define MOON_COLOR float4(0.0624, 0.1196, 0.2745, 0.46)
+
+// Half-width of the sun/moon crossfade, expressed as the sun direction's vertical component.
+// Must be positive; 0.05 corresponds to approximately 2.9 degrees on either side of the horizon.
+#ifndef DAY_NIGHT_BLEND_HEIGHT
+#define DAY_NIGHT_BLEND_HEIGHT 0.05
+#endif
 
 // End dimension settings
 #define ENABLE_END_SUNLIGHT 1
@@ -206,6 +226,16 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 
 // Set to 1 to disable all path traced fog except water (underwater fog remains enabled)
 #define DISABLE_PATH_TRACED_FOG_EXCEPT_WATER 0
+
+// Disable all path-traced fog, including underwater scattering and local sunlight fog attenuation.
+#ifndef DISABLE_PATH_TRACED_FOG
+#define DISABLE_PATH_TRACED_FOG 1
+#endif
+
+// Apply the same full fog bypass only while ray reconstruction is active.
+#ifndef RR_DISABLE_PATH_TRACED_FOG
+#define RR_DISABLE_PATH_TRACED_FOG 1
+#endif
 
 // DLSS Ray Reconstruction Tuning
 
@@ -309,21 +339,21 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define AUTO_EXPOSURE_MIN -16.0
 #define AUTO_EXPOSURE_MAX 6.0
 
-#define EXPOSURE_MIN -1.6
+#define EXPOSURE_MIN -12.0
 #define EXPOSURE_MAX 6.0
 #define EXPOSURE_MAX_DAY 6.0
 #define EXPOSURE_MAX_NIGHT 6.0
 
 // Target scene-linear gray and additional exposure in stops, for both tonemappers.
 #define TARGET_EXPOSURE_EV 0.18
-#define EXPOSURE_COMPENSATION_EV 0.55
+#define EXPOSURE_COMPENSATION_EV 0.35
 
 // Fraction of histogram tiles included, from darkest to brightest.
 #define EXPOSURE_PERCENTILE 0.75
 
 // Blend toward the full arithmetic mean to make bright areas affect exposure more.
 // 0 restores percentile-only metering; 1 uses the full mean.
-#define EXPOSURE_HIGHLIGHT_METERING 0.55
+#define EXPOSURE_HIGHLIGHT_METERING 0.45
 
 // Minimum scene luminance that auto-exposure will adapt down to.
 // Raise to keep dark scenes darker; lower to allow more adaptation. Must be positive.
@@ -356,6 +386,17 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 // Only active while RTXBoost has RR turned on, otherwise the pack renders as usual.
 // 0 removes the RR code from the build entirely.
 #define ENABLE_RAY_RECONSTRUCTION 1
+
+// Replace subsurface random walks with a local BRDF only while RR is active.
+#ifndef RR_APPROXIMATE_SSS
+#define RR_APPROXIMATE_SSS 1
+#endif
+
+// Experimental RR comparison: keep the radiance and albedo guides in ACEScg.
+// 0 retains the linear Rec.709 RR interface.
+#ifndef RR_ACESCG_INPUT
+#define RR_ACESCG_INPUT 1
+#endif
 
 // Experiment with blue-noise diffuse directions at every bounce while RR is active.
 // 0 restores PCG sampling for comparison.
@@ -412,7 +453,7 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 
 // Glossy surfaces in RR mode: the specular hit distance follows mirror-like bounces up to the first
 // rough surface instead of ending after the first bounce.
-#define RR_SPEC_CHAIN_HITDIST 0
+#define RR_SPEC_CHAIN_HITDIST 1
 
 // RR's specular albedo guide includes the multiple-scattering energy brdf.hlsl adds to rough specular.
 // 0 = single scattering only.

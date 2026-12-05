@@ -36,7 +36,7 @@
 
     struct shadowPayload { 
         float3 transmission; 
-        float3 glassTransmission; // Linear Rec.709, accumulated separately from AP0 attenuation.
+        float3 glassTransmission; // Linear Rec.709, accumulated separately from working-space attenuation.
         float3 refractionSurfacePos;
         float3 refractiveWeight;
         bool traversedRefraction;
@@ -46,7 +46,7 @@
     float3 ApplyGlassTransmission(float3 lightACES, float3 glassTransmission)
     {
         if (all(glassTransmission == 1.0f)) return lightACES;
-        return LinearSRGBToACES(ACESToLinearSRGB(lightACES) * glassTransmission);
+        return LinearSRGBToACEScg(ACEScgToLinearSRGB(lightACES) * glassTransmission);
     }
 
     void TraceShadowRay(in RayDesc ray, out shadowPayload payload) { 
@@ -75,7 +75,7 @@
                         if (isCloud)
                             transmission *= saturate(1.0f - CLOUD_SHADOW_OPACITY);
                         else
-                            payload.glassTransmission *= saturate(ACESToLinearSRGB(surfaceInfo.color)) * (1.0f - surfaceInfo.alpha);
+                            payload.glassTransmission *= saturate(ACEScgToLinearSRGB(surfaceInfo.color)) * (1.0f - surfaceInfo.alpha);
                     }
                     continue;
                 }
@@ -159,7 +159,7 @@
                         }
                     }
                     else if (hitInfo.materialType == MATERIAL_TYPE_WATER) {
-                        float3 waterExtinction = calcTransmittance(q.CandidateTriangleRayT(), getMediaExtinction(MEDIA_TYPE_WATER).rgb);
+                        float3 waterExtinction = LinearSRGBToACEScg(calcTransmittance(q.CandidateTriangleRayT(), getMediaExtinction(MEDIA_TYPE_WATER).rgb));
                         transmission *= waterExtinction;
                         continue;
                     }

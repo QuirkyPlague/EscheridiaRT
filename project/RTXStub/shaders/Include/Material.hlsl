@@ -249,7 +249,7 @@
         // A ray usually crosses both entry and exit interfaces. Split the material
         // tint across those interfaces so the pair applies the original tint once,
         // rather than squaring it and making colored glass too dark.
-        return sqrt(saturate(ACESToLinearSRGB(surfaceColor)));
+        return sqrt(saturate(ACEScgToLinearSRGB(surfaceColor)));
     }
 
     // The following material code was created by combining shading logic from Actor, ActorGlint, ActorTint, and ActorMultiTexture materials
@@ -614,7 +614,7 @@
                     emissive = (sample.a * sample.a) * 0.0125;
                 }
                 surfaceInfo.emissive = emissive;
-                surfaceInfo.color.rgb = LinearSRGBToACES(portalColour);
+                surfaceInfo.color.rgb = LinearSRGBToACEScg(portalColour);
                 surfaceInfo.metalness = 1.0;
                 surfaceInfo.roughness = 1.0;
                 surfaceInfo.subsurface = 0.0;
@@ -732,7 +732,7 @@
         if (!isEndPortal(objectInstance))
         {
             surfaceInfo.color = color.rgb;
-            surfaceInfo.color = LinearSRGBToACES(SRGBToLinear(surfaceInfo.color));
+            surfaceInfo.color = LinearSRGBToACEScg(SRGBToLinear(surfaceInfo.color));
         }
         #if WHITE_FURNACE == 1
             surfaceInfo.color = 1.0.xxx;

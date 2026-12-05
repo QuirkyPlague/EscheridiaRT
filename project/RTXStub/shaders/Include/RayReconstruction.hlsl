@@ -60,6 +60,7 @@
 #include "Util.hlsl"
 #include "settings.hlsl"
 #include "tonemapping.hlsl"
+#include "colors.hlsl"
 
 static const float kRRMarker = 1729.0f; // exact in fp16 (< 2048)
 static const float kRRAck = 1741.0f;
@@ -223,14 +224,27 @@ float3 rrPreExpose(float3 color)
 }
 
 // CopyToFinal, on the DLSS output: takes the pre-exposure out again in RR frames.
-float3 rrRemovePreExposure(float3 color)
+float3 rrRemovePreExposure(float3 color, out bool rrFrame)
 {
+    rrFrame = false;
 #if ENABLE_RAY_RECONSTRUCTION
     float4 frame = bufferIncidentLight[kRRFrameSlot];
     if (frame.x == 1.0f && frame.z == float(g_view.frameCount & 65535u) && frame.y > 0.0f)
+    {
+        rrFrame = true;
         return color / frame.y;
+    }
 #endif
     return color;
+}
+
+float3 rrGuideColor(float3 color)
+{
+#if RR_ACESCG_INPUT
+    return color;
+#else
+    return ACEScgToLinearSRGB(color);
+#endif
 }
 
 // FinalCombine must not overwrite the marker (outside the image) or, in packed RR modes, the guides.
@@ -291,7 +305,7 @@ float4 rrPackGuide(float3 normal, float roughness, float3 diffuseAlbedo, float3 
     uint ox = rrQuantize(oct.x, 2048u);
     uint oy = rrQuantize(oct.y, 2048u);
     uint r = rrQuantize(roughness, 128u);
-    float3 d = sqrt(saturate(diffuseAlbedo));
+    float3 d = sqrt(saturate(rrGuideColor(diffuseAlbedo)));
     uint dr = rrQuantize(d.r, 256u), dg = rrQuantize(d.g, 256u), db = rrQuantize(d.b, 256u);
     uint sl = rrQuantize(sqrt(saturate(luminanceACES(specularAlbedo))), 128u);
     return float4(
@@ -477,8 +491,8 @@ void rrEndPixel(float3 rayOrigin, float3 rayDirection, float primaryDistance)
     {
         normal = normalize(g_rrNormal);
         roughness = g_rrRoughness;
-        diffuseAlbedo = all(isfinite(g_rrDiffuseAlbedo)) ? g_rrDiffuseAlbedo : 0.5f;
-        specularAlbedo = all(isfinite(g_rrSpecularAlbedo)) ? g_rrSpecularAlbedo : 0.0f;
+        diffuseAlbedo = all(isfinite(g_rrDiffuseAlbedo)) ? saturate(rrGuideColor(g_rrDiffuseAlbedo)) : 0.5f;
+        specularAlbedo = all(isfinite(g_rrSpecularAlbedo)) ? saturate(rrGuideColor(g_rrSpecularAlbedo)) : 0.0f;
         hitDistance = g_rrHitDistance;
 #if RR_DIFFUSE_HITDIST
         if (g_rrDiffuseHitDistance >= 0.0f) diffuseHitDistance = g_rrDiffuseHitDistance;

@@ -6,7 +6,7 @@ float luminance(float3 color) {
 }
 
 float luminanceACES(float3 color) {
-    return dot(color, float3(0.34396645, 0.72816610, -0.07213255));
+    return dot(color, float3(0.27222872, 0.67408177, 0.05368952));
 }
 
 #endif //TONEMAPPING_HLSL

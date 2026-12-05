@@ -511,6 +511,67 @@
         / max(eps, 1.0f - avgEF);
         return f_ss + f_ms;
     }
+
+    // Fit to the cosine-weighted hemispherical integral of Disney's subsurface
+    // shape. Its coefficients are quadratic in roughness; the view fit keeps
+    // the local lobe's white-environment response close to one.
+    float DisneySSSNormalization(float NdotV, float roughness)
+    {
+        float x = 2.0 * sqrt(saturate(NdotV)) - 1.0;
+        float3 c = float3(-0.028012032, 0.005909632, -0.027594240);
+        c = c * x + float3(0.163334848, -0.063104832, 0.029042432);
+        c = c * x + float3(-0.056937088, 0.062575616, 0.018382848);
+        c = c * x + float3(-0.574009920, 0.216889216, -0.005259136);
+        c = c * x + float3(0.611401080, -0.381703176, -0.008667920);
+        c = c * x + float3(0.519630740, -0.067227836, -0.051431532);
+        c = c * x + float3(-1.051852418, 0.546703438, 0.080640578);
+        c = c * x + float3(-0.047039546, -0.453009129, -0.044237040);
+        c = c * x + float3(1.212213354, 0.144122503, 0.009051981);
+        float r = saturate(roughness);
+        return c.x + r * (c.y + r * c.z);
+    }
+
+    float3 DisneySSSBRDF(float NdotL, float NdotV, float LdotH, float3 rho,
+        float roughness, float3 F, float normalization)
+    {
+        float Fss90 = LdotH * LdotH * saturate(roughness);
+        float lightScatter = 1.0 + (Fss90 - 1.0) * pow(1.0 - saturate(NdotL), 5.0);
+        float viewScatter = 1.0 + (Fss90 - 1.0) * pow(1.0 - saturate(NdotV), 5.0);
+        float shape = 1.25 * (lightScatter * viewScatter *
+            (1.0 / max(NdotL + NdotV, 1e-4) - 0.5) + 0.5);
+        return (1.0 - F) * rho * (shape / (PI * normalization));
+    }
+
+    float3 EvaluateRRSSSDiffuse(float3 N, float3 L, float3 V, float3 rho, float roughness,
+        float3 F0, float amount, float normalization)
+    {
+        float NdotL = dot(N, L);
+        float NdotV = dot(N, V);
+        if (NdotL <= 0.0 || NdotV <= 0.0) return 0.0;
+        float3 H = normalize(L + V);
+        float LdotH = saturate(dot(L, H));
+        float3 F = fresnelSchlick(LdotH, F0);
+        float3 baseDiffuse;
+        #if DIFFUSE_METHOD == 1
+            float3 T, B;
+            BuildOrthonormalBasis(N, T, B);
+            float3 wi = float3(dot(L, T), dot(L, B), NdotL);
+            float3 wo = float3(dot(V, T), dot(V, B), NdotV);
+            baseDiffuse = (1.0 - F) * f_EON(rho, roughness, wi, wo, USE_ACCURATE_DIFFUSE_BRDF);
+        #elif DIFFUSE_METHOD == 2
+            float3 FV = fresnelSchlick(NdotV, F0);
+            float3 FL = fresnelSchlick(NdotL, F0);
+            float facing = 0.5 + 2.0 * LdotH * LdotH * roughness;
+            baseDiffuse = (1.0 - FV) * (1.0 - FL) * rho / PI *
+                (1.0 + (facing - 1.0) * pow(1.0 - NdotV, 5.0)) *
+                (1.0 + (facing - 1.0) * pow(1.0 - NdotL, 5.0));
+        #else
+            baseDiffuse = (1.0 - F) * rho / PI;
+        #endif
+        float3 subsurface = DisneySSSBRDF(NdotL, NdotV, LdotH, rho, roughness, F, normalization);
+        return lerp(baseDiffuse, subsurface, amount);
+    }
+
     // Computes EON directional albedo:
     float3 E_EON(float3 rho, float r, float3 wi_local, bool exact)
     {

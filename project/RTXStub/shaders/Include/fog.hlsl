@@ -3,6 +3,9 @@
 
     #include "shadows.hlsl"
     #include "tonemapping.hlsl"
+    #include "sky.hlsl"
+    #include "DirectLighting.hlsl"
+
 
     float CS(float g, float costh) {
         return 3.0 *
@@ -35,18 +38,6 @@
     }
 
 
-    bool RaySphereIntersect(float3 rayOrig, float3 rayDir, float sphereRad, out float t0, out float t1)
-    {
-        t0 = 0.0f; t1 = 0.0f;
-        float b = dot(rayOrig, rayDir);
-        float c = dot(rayOrig, rayOrig) - (sphereRad * sphereRad);
-        float d = b * b - c;
-        if (d < 0.0f) return false;
-        float sqrtD = sqrt(max(d, 0.0f));
-        t0 = -b - sqrtD;
-        t1 = -b + sqrtD;
-        return true;
-    }
     
     bool IntersectHeightSlab(
     float3 rayOrigin,
@@ -81,167 +72,7 @@
     }
     
 
-    // Ok im gonna keep it a buck 50 here, this shit was ai generated
-    // This also goes for SampleHeightDensity() below it
-    // I have no clue how it works aside from the provided comments 
-    // From what it told me its basically like a binary search to get proper height intersection from the resource pack values
-    // Probably gonna remove this to do height based on delta tracking and pass in resource pack values for that instead
-    float IntegrateHeightDensity(
-    float3 origin,
-    float3 direction,
-    float t0,
-    float t1)
-    {
-        float scale = g_view.heightToFogScale;
-        float bias  = g_view.heightToFogBias;
 
-        // Height fog disabled for underwater camera.
-        if (g_view.cameraIsUnderWater)
-        return t1 - t0;
-
-        float dy = direction.y;
-
-        // Horizontal ray: density is constant.
-        if (abs(scale * dy) < 1e-6)
-        {
-            float density = saturate(origin.y * scale + bias);
-            return (t1 - t0) * density;
-        }
-
-        // Density at t is:
-        //
-        // d(t) = saturate(a*t + b)
-        //
-        float a = scale * dy;
-        float b = origin.y * scale + bias;
-
-        // Integral of saturate(a*t + b).
-        //
-        // F(t) is the antiderivative.
-        
-
-        // This nested-function form may not be accepted by your shader compiler,
-        // so the implementation below is the compiler-safe version.
-        float x0 = a * t0 + b;
-        float x1 = a * t1 + b;
-
-        // If both endpoints are in the same clamped region,
-        // we can handle it directly.
-        if (x0 <= 0.0 && x1 <= 0.0)
-        return 0.0;
-
-        if (x0 >= 1.0 && x1 >= 1.0)
-        return t1 - t0;
-
-        // Split the interval at density transitions.
-        float result = 0.0;
-
-        float ta = t0;
-        float tb = t1;
-
-        // Collect transition points.
-        float tZero = -b / a;
-        float tOne  = (1.0 - b) / a;
-
-        float cuts[4];
-        int count = 0;
-
-        cuts[count++] = t0;
-
-        if (tZero > t0 && tZero < t1)
-        cuts[count++] = tZero;
-
-        if (tOne > t0 && tOne < t1)
-        cuts[count++] = tOne;
-
-        cuts[count++] = t1;
-
-        // Sort transition points.
-        for (int i = 1; i < count; ++i)
-        {
-            float v = cuts[i];
-            int j = i - 1;
-
-            while (j >= 0 && cuts[j] > v)
-            {
-                cuts[j + 1] = cuts[j];
-                --j;
-            }
-
-            cuts[j + 1] = v;
-        }
-
-        for (int i = 0; i < count - 1; ++i)
-        {
-            float l = cuts[i];
-            float r = cuts[i + 1];
-
-            float mid = 0.5 * (l + r);
-            float density = saturate(a * mid + b);
-
-            if (density <= 0.0)
-            continue;
-
-            if (density >= 1.0)
-            {
-                result += r - l;
-            }
-            else
-            {
-                result +=
-                0.5 * a * (r * r - l * l) +
-                b * (r - l);
-            }
-        }
-
-        return result;
-    }
-    float SampleHeightFogDistance(
-    float3 origin,
-    float3 direction,
-    float tEnd,
-    float sigmaT,
-    float random)
-    {
-        float target =
-        -log(max(1.0 - random, 1e-6));
-
-        float totalOpticalDepth =
-        sigmaT *
-        IntegrateHeightDensity(
-        origin,
-        direction,
-        0.0,
-        tEnd);
-
-        // No interaction before tEnd.
-        if (target >= totalOpticalDepth)
-        return tEnd + 1.0;
-
-        float lo = 0.0;
-        float hi = tEnd;
-
-        // Invert integrated optical depth.
-        for (int i = 0; i < 16; ++i)
-        {
-            float mid = 0.5 * (lo + hi);
-
-            float opticalDepth =
-            sigmaT *
-            IntegrateHeightDensity(
-            origin,
-            direction,
-            0.0,
-            mid);
-
-            if (opticalDepth < target)
-            lo = mid;
-            else
-            hi = mid;
-        }
-
-        return 0.5 * (lo + hi);
-    }
     
 
     
@@ -454,7 +285,7 @@
         + saturate(draineWeight) * pD;
     }
 
-float3 SampleApproximateMie(
+    float3 SampleApproximateMie(
     float3 forward,
     float gHG,
     float gD,
@@ -465,54 +296,54 @@ float3 SampleApproximateMie(
     bool usePhaseNoise,
     out float pdf,
     out float exactCosTheta)
-{
-    forward = normalize(forward);
-    draineWeight = saturate(draineWeight);
-    alpha = max(alpha, 0.0f);
-
-    bool sampleDraine = NextFloat(rng) < draineWeight;
-    float g = sampleDraine ? clamp(gD, -0.99f, 0.99f) : clamp(gHG, -0.99f, 0.99f);
-    bool firstProposal = true;
-    [loop]
-    while (true)
     {
-        float xi = NextFloat(rng);
-        if (usePhaseNoise && firstProposal) xi = phaseNoise.x;
-        firstProposal = false;
-        float t = 2.0f * xi - 1.0f;
-        float g2 = g * g;
-        float denom = 1.0f + g * t;
-        exactCosTheta = (2.0f * t * (1.0f + g2) + g * (3.0f + t * t) + g * g2 * (t * t - 1.0f))
+        forward = normalize(forward);
+        draineWeight = saturate(draineWeight);
+        alpha = max(alpha, 0.0f);
+
+        bool sampleDraine = NextFloat(rng) < draineWeight;
+        float g = sampleDraine ? clamp(gD, -0.99f, 0.99f) : clamp(gHG, -0.99f, 0.99f);
+        bool firstProposal = true;
+        [loop]
+        while (true)
+        {
+            float xi = NextFloat(rng);
+            if (usePhaseNoise && firstProposal) xi = phaseNoise.x;
+            firstProposal = false;
+            float t = 2.0f * xi - 1.0f;
+            float g2 = g * g;
+            float denom = 1.0f + g * t;
+            exactCosTheta = (2.0f * t * (1.0f + g2) + g * (3.0f + t * t) + g * g2 * (t * t - 1.0f))
             / (2.0f * denom * denom);
-        exactCosTheta = clamp(exactCosTheta, -1.0f, 1.0f);
+            exactCosTheta = clamp(exactCosTheta, -1.0f, 1.0f);
 
-        // Draine is HG multiplied by (1 + alpha * cosTheta^2).
-        if (!sampleDraine || NextFloat(rng) * (1.0f + alpha) <= 1.0f + alpha * exactCosTheta * exactCosTheta)
+            // Draine is HG multiplied by (1 + alpha * cosTheta^2).
+            if (!sampleDraine || NextFloat(rng) * (1.0f + alpha) <= 1.0f + alpha * exactCosTheta * exactCosTheta)
             break;
-    }
+        }
 
-    float azimuth = NextFloat(rng);
-    if (usePhaseNoise) azimuth = phaseNoise.y;
-    float phi = 2.0f * PI * azimuth;
-    float sinTheta = sqrt(max(0.0f, 1.0f - exactCosTheta * exactCosTheta));
+        float azimuth = NextFloat(rng);
+        if (usePhaseNoise) azimuth = phaseNoise.y;
+        float phi = 2.0f * PI * azimuth;
+        float sinTheta = sqrt(max(0.0f, 1.0f - exactCosTheta * exactCosTheta));
 
-    float3 tangent;
-    float3 bitangent;
-    buildOrthonormalBasis(forward, tangent, bitangent);
+        float3 tangent;
+        float3 bitangent;
+        buildOrthonormalBasis(forward, tangent, bitangent);
 
-    float3 nextDirection = normalize(
+        float3 nextDirection = normalize(
         tangent * (cos(phi) * sinTheta) +
         bitangent * (sin(phi) * sinTheta) +
         forward * exactCosTheta
-    );
+        );
 
-    // Compute the mixture PDF using the exact analytical cosine
-    float pHG = PhaseHG(exactCosTheta, gHG);
-    float pD  = evalDraine(exactCosTheta, clamp(gD, -0.99f, 0.99f), alpha);
-    pdf = (1.0f - draineWeight) * pHG + draineWeight * pD;
+        // Compute the mixture PDF using the exact analytical cosine
+        float pHG = PhaseHG(exactCosTheta, gHG);
+        float pD  = evalDraine(exactCosTheta, clamp(gD, -0.99f, 0.99f), alpha);
+        pdf = (1.0f - draineWeight) * pHG + draineWeight * pD;
 
-    return nextDirection;
-}
+        return nextDirection;
+    }
 
 
     float3 SampleDraine(
@@ -624,46 +455,68 @@ float3 SampleApproximateMie(
 
         nextDirection = normalize(nextDirection);
 
-        pdf = PhaseDraine(cosTheta, g, alpha);
+        pdf = evalDraine(cosTheta, g, alpha);
 
         return nextDirection;
     }
 
-    float3 SampleUniformSphere(float2 xi)
-    {
-        float z = 1.0 - 2.0 * xi.x;
-        float r = sqrt(max(0.0, 1.0 - z * z));
-        float phi = 2.0 * PI * xi.y;
-        return float3(r * cos(phi), r * sin(phi), z);
-    }
+    
 
-    float3 GetAtmosphereSunTransmittance(float3 origin, float3 dir, in bool hitWater)
-    {
-        const float ATMOSPHERE_RADIUS = 550.0f;
+    void VL_FOG(float3 pos, float3 dir, float hitDist, float3 lightDir, bool hitWater, in PathRNG rng,  inout float3 color) {
+        //calculate steps and distance
+        const int volumetricSteps = VL_FOG_STEPS;
+        float maxDist = min(hitDist, MAX_FOG_DISTANCE);
 
-        float t0, t1;
-        if (!RaySphereIntersect(origin, dir, ATMOSPHERE_RADIUS, t0, t1) || t1 <= 0.0f)
-        return 1.0;
+        float stepSize = maxDist / (float)volumetricSteps;
 
-        float3 sigmaT3 =
-        inEnd
-        ? getMediaPrimaryExtinction() * END_FOG_EXTINCTION_INTENSITY
-        : getMediaPrimaryExtinction() * 0.3;
+        float4 sunlightColor = GetMainDirectLightColor(pos, lightDir, rng);
 
-        sigmaT3 = lerp(
-        sigmaT3,
-       float3(0.0125, 0.0125, 0.0125),
-        getBiomeAdjustedRainLevel());
+        float3 scattering = getScattering() * 164.5;
+        float3 extinction = getMediaPrimaryExtinction();
 
-        if(hitWater)
-        {
-            sigmaT3 = getMediaExtinction(MEDIA_TYPE_WATER).rgb * 0.03;
+        bool inWater = g_view.cameraIsUnderWater;
+        float3 mediaExtinction = hitWater ? getMediaExtinction(MEDIA_TYPE_WATER).rgb : getMediaExtinction(MEDIA_TYPE_AIR).rgb * 17; 
+        extinction = mediaExtinction;
+
+        float3 totalScattering = 0;
+        float3 transmittance = 1.0;
+
+        DirectLight light;
+
+        const float sunRadius = SUN_RADIUS; 
+        float gHG, gD, alpha, draineWeight;
+        GetApproximateMieParameters(5, gHG, gD, alpha, draineWeight);
+        
+        float uniformPhase = 1.0 / (4.0 * PI);
+        float density = inWater ? 0.07 : 0.023;
+        
+        // Sample sky once for ambient lighting (more efficient than per-step)
+        float3 cameraPosKm = (pos - g_view.viewOriginSteveSpace) * 0.001;
+        float3 skyAmbient = RenderHillaireAnalytical(cameraPosKm, dir, getTrueDirectionToSun(), 
+                                                     inEnd ? END_SUN_INTENSITY : SUN_INTENSITY, rng, 0.25, false);
+        skyAmbient *= 0.0;  // Reduce sky contribution to prevent overexposure
+        
+        for(int i = 0; i < volumetricSteps; i++) {
+            float increment = (float(i) + NextFloat(rng)) * stepSize;
+            float3 rayPos = pos + dir * increment;
+
+            light = sampleVolumetricDirectLightData(lightDir, sunlightColor.rgb, SUN_INTENSITY, sunRadius, true, rayPos, dir, rng, hitWater, false, 0.0, false, true);
+
+            float phase = PhaseApproximateMie(dot(dir, lightDir), gHG, gD, alpha, draineWeight);
+
+            float fMS = (1.0 - exp(-15.0 * density * extinction.x)) * 1.0 / max(extinction.x, 1e-5);
+            fMS = lerp(fMS, fMS * 0.99, smoothstep(0.99, 1.0, fMS));
+            
+            float3 directLight = (light.radiance * scattering) * phase;
+            float3 ambientLight = skyAmbient * uniformPhase;
+            
+            float3 singleScattering = (directLight + ambientLight) * fMS;
+            float3 sampleTransmittance = calcTransmittance(stepSize, extinction * density);
+            float3 inscatter = transmittance * singleScattering * (1.0 - clamp(sampleTransmittance, 0.0, 1.0));
+            totalScattering += inscatter;
+            transmittance *= sampleTransmittance;
         }
-
-        float integratedDensity = IntegrateHeightDensity(origin, dir, max(t0, 0.0f), t1);
-        return exp(-max(sigmaT3, 0.0f) * integratedDensity);
+        color = color * transmittance + totalScattering;
     }
-    
-    
 
 #endif //FOG_HLSL

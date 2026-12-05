@@ -84,5 +84,11 @@ void FinalCombine(
    
     // if rr is active do not use the offline path tracing output. just use the current sample
     // At DLAA the RR marker is an image pixel: its alpha carries the code (RayReconstruction.hlsl).
-    outputBufferFinal[pixelPos] = float4(rrActive ? rrPreExpose(currentSample) : historyColor, rrMarkerAlpha(pixelPos, mode, finalAlpha));
+    float3 outputColor = rrActive ? rrPreExpose(currentSample) : historyColor;
+    if (isUpscalingEnabled()
+#if ENABLE_RAY_RECONSTRUCTION && RR_ACESCG_INPUT
+        && !rrActive
+#endif
+    ) outputColor = ACEScgToLinearSRGB(outputColor);
+    outputBufferFinal[pixelPos] = float4(outputColor, rrMarkerAlpha(pixelPos, mode, finalAlpha));
 }

@@ -127,9 +127,9 @@ void Frag(FragmentInput fragInput,inout FragmentOutput fragOutput){
     
     #if DISABLE_RASTER_OBJECTS!=1 || !WHITE_FURNACE
     #if TONEMAP_MODE==0
-    hdr=tonemapAgX(ACESToLinearSRGB(hdr));
+    hdr=tonemapAgX(ACEScgToLinearSRGB(hdr));
     #elif TONEMAP_MODE==1
-    hdr=ACEScgToDisplaySRGB(ACESApplyContrast(ACESToACEScg(hdr)));
+    hdr=ACEScgToDisplaySRGB(ACESApplyContrast(hdr));
     #else
     #error Invalid TONEMAP_MODE
     #endif

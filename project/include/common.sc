@@ -100,11 +100,19 @@ vec3 linearToRec2020OETF(vec3 color)
 }
 
 // Bloom implementation is based on: https://learnopengl.com/Guest-Articles/2022/Phys.-Based-Bloom
+vec3 ACEScgToLinearSRGB(vec3 color)
+{
+    return vec3(
+        dot(color, vec3(1.70505097, -0.62179200, -0.08325897)),
+        dot(color, vec3(-0.13025637, 1.14080469, -0.01054832)),
+        dot(color, vec3(-0.02400337, -0.12896901, 1.15297238)));
+}
+
 float KarisAverage(vec3 col){
     // Formula is 1 / (1 + luma)
     // luma = luminance(gamma_correct(hdr))
     
-     col = max(ACESToLinearSRGB(col), vec3(0.0, 0.0, 0.0));
+     col = max(ACEScgToLinearSRGB(col), vec3(0.0, 0.0, 0.0));
      float luma = 0.0;
      #if COLOR_SPACE == 2
          luma = luminance(linearToRec2020OETF(col))*.25;

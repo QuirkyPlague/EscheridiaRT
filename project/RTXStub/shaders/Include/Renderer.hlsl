@@ -43,7 +43,7 @@
         float2 xi = NextFloat2(rng);
         #if ENABLE_RAY_RECONSTRUCTION && RR_BLUE_NOISE_SUN
             if (rrBlueNoiseActive())
-                xi = SampleSTBN2(g_rrPixel + salt, bounce, sampleIndex);
+            xi = SampleSTBN2(g_rrPixel + salt, bounce, sampleIndex);
         #endif
         return xi;
     }
@@ -75,7 +75,7 @@
         (float)((packedData >> 16) & 0xff) / 255.0,
         (float)((packedData >> 8) & 0xff) / 255.0);
         // The packed channels are treated as linear Rec.709 by the existing lighting.
-        lightData.color = LinearSRGBToACES(lightData.color);
+        lightData.color = LinearSRGBToACEScg(lightData.color);
         lightData.intensity = (float)((packedData >> 0) & 0xff) / 255.0;
         return lightData;
     }
@@ -86,7 +86,7 @@
 
     float PointLightImportance(float3 color)
     {
-        // AP0's blue primary has negative Y; keep nonzero contributions sampleable.
+        // Keep nonzero contributions sampleable even for near-zero luminance.
         float maxChannel = max(abs(color.r), max(abs(color.g), abs(color.b)));
         return max(luminanceACES(color), 1e-4 * maxChannel);
     }
@@ -123,6 +123,71 @@
         float targetBRDF = PointLightImportance(lightData.color * (max(diffuse + specular, 0.0) + 1e-4));
         return targetBRDF * lightData.intensity * POINT_LIGHT_INTENSITY *
         NdotL * distanceFade / max(distanceSquared, 1e-4);
+    }
+
+    float3 SampleSSSExitPointLight(float3 position, float3 normal, uint bounce, inout PathRNG rng)
+    {
+        uint lightCount = min(g_view.cpuLightsCount, 98304u);
+        if (lightCount == 0) return 0.0;
+        uint candidateCount = min(lightCount, uint(bounce == 0 ? RIS_LIGHT_CANDIDATE_COUNT : RIS_LIGHT_CANDIDATE_COUNT_INDIRECT));
+        Reservoir reservoir;
+        InitReservoir(reservoir);
+        LightInfo selectedLight;
+        selectedLight.position = 0.0;
+        selectedLight.packedData = 0;
+        float selectedTarget = 0.0;
+
+        [loop]
+        for (uint candidate = 0; candidate < candidateCount; ++candidate)
+        {
+            uint index = min(uint(NextFloat(rng) * lightCount), lightCount - 1u);
+            LightInfo candidateLight = inputLightsBuffer[index];
+            LightData data = UnpackLight(candidateLight.packedData);
+            float3 toLight = float3(candidateLight.position) - position;
+            float distanceSquared = dot(toLight, toLight);
+            float3 lightDirection = toLight * rsqrt(max(distanceSquared, 1e-6));
+            float target = PointLightImportance(data.color) * data.intensity *
+            max(dot(normal, lightDirection), 0.0) * PointLightDistanceFade(distanceSquared) /
+            max(distanceSquared, 1e-4);
+            if (UpdateReservoir(reservoir, index, target * float(lightCount), rng))
+            {
+                selectedLight = candidateLight;
+                selectedTarget = target;
+            }
+        }
+        if (reservoir.weightSum <= 0.0) return 0.0;
+        FinalizeReservoir(reservoir, selectedTarget);
+
+        LightData light = UnpackLight(selectedLight.packedData);
+        float3 toLight = float3(selectedLight.position) - position;
+        float distanceSquared = dot(toLight, toLight);
+        float distance = sqrt(max(distanceSquared, 1e-6));
+        float3 direction = toLight / distance;
+        float cosine = max(dot(normal, direction), 0.0);
+        float fade = PointLightDistanceFade(distanceSquared);
+        if (reservoir.W <= 0.0 || cosine <= 0.0 || fade <= 0.0) return 0.0;
+
+        RayDesc shadowRay;
+        shadowRay.Origin = offset_ray(position, normal);
+        shadowRay.TMin = 0.0;
+        shadowRay.TMax = max(distance - 0.55, 0.0);
+        float3 shadowedColor = 0.0;
+        [loop]
+        for (uint sampleIndex = 0; sampleIndex < POINT_LIGHT_SHADOW_SAMPLES; ++sampleIndex)
+        {
+            shadowRay.Direction = randConeJitter(direction, POINT_LIGHT_SHADOW_RADIUS,
+            ShadowJitterXi(rng, uint2(211u, 43u), bounce, sampleIndex));
+            NextFloat2(rng);
+            if (shadowRay.TMax > shadowRay.TMin)
+            {
+                shadowPayload shadow;
+                TraceShadowRay(shadowRay, shadow);
+                shadowedColor += ApplyGlassTransmission(light.color, shadow.glassTransmission) * shadow.transmission;
+            }
+            else shadowedColor += light.color;
+        }
+        return shadowedColor * (light.intensity * POINT_LIGHT_INTENSITY * cosine * fade * reservoir.W /
+        (PI * max(distanceSquared, 1e-4) * float(POINT_LIGHT_SHADOW_SAMPLES)));
     }
 
 
@@ -192,23 +257,25 @@
             // not on the already accumulated camera-side throughput.
             float3x3 weight = float3x3(throughput.x, 0, 0, 0, throughput.y, 0, 0, 0, throughput.z);
             float3x3 filter = float3x3(tint.x, 0, 0, 0, tint.y, 0, 0, 0, tint.z);
-            float3x3 glass = mul(sRGB_to_AP0, mul(filter, AP0_to_sRGB));
+            float3x3 glass = mul(sRGB_to_AP1, mul(filter, AP1_to_sRGB));
             colorTransfer = hasGlassTransfer ? mul(colorTransfer, mul(weight, glass)) : mul(weight, glass);
             throughput = 1.0;
             hasGlassTransfer = true;
         }
     };
 
-    float4 GetMainDirectLightColor(float3 position, float3 lightDirection, inout PathRNG rng)
+    
+
+    float SunBlendWeight(float3 sunDirection)
     {
-        float4 color = inEnd ? float4(END_SUN_COLOR, END_SUN_INTENSITY) : getSunColor();
-        if (inEnd || getTrueDirectionToSun().y > 0.0)
-        {
-            float3 atmospherePos = float3(0.0, EARTH_RADIUS + 0.501, 0.0)
-            + (position - g_view.viewOriginSteveSpace) * 0.001;
-            color.rgb *= EvaluateAnalyticTransmittance(atmospherePos, lightDirection, NextFloat(rng));
-        }
-        return color;
+        float width = max(DAY_NIGHT_BLEND_HEIGHT, 1e-4);
+        return inEnd ? 1.0 : smoothstep(-width, width, sunDirection.y);
+    }
+
+    float4 GetCelestialDirectLightColor(float3 position, float3 direction, bool isMoon, inout PathRNG rng)
+    {
+        if (isMoon) return MOON_COLOR;
+        return GetSunDirectLightColor(position, direction, rng);
     }
 
     float GetMainSurfaceLightIntensity(float4 color)
@@ -228,22 +295,28 @@
 
         float3 mainLightDir = sunDir;
 
-        float4 sunColor = inEnd ? float4(END_SUN_COLOR, END_SUN_INTENSITY) : getSunColor();
+        float4 sunColor = inEnd ? float4(END_SUN_COLOR, END_SUN_INTENSITY) : NOON_SUN_COLOR;
         
         float sunEv = inEnd ? 1.0 * exp2( 0.03 * sunColor.a) : 1.0 * exp2(sunColor.a * SUN_INTENSITY);
         float skyLuminanceMult = inEnd ? END_RAYLEIGH_MULT : RAYLEIGH_MULT;
-        float3 sunLuminance = inEnd ? 0.00000045 * exp2( sunColor.a * SUN_INTENSITY) : 0.00065 * exp2( sunColor.a * SUN_INTENSITY);
+        float3 sunLuminance = inEnd ? 0.00000045 * exp2( sunColor.a * SUN_INTENSITY) : 0.00035 * exp2( sunColor.a * SUN_INTENSITY);
         float sunStrength = luminance( sunColor.rgb * sunLuminance);
+        if (!inEnd)
+        {
+            float4 moonColor = MOON_COLOR;
+            float moonStrength = luminance(moonColor.rgb * (0.0035 * exp2(moonColor.a * SUN_INTENSITY)));
+            sunStrength = lerp(moonStrength, sunStrength, SunBlendWeight(sunDir));
+        }
         mainLightDir =  sunDir;
         // The atmosphere function adds the planet radius internally; pass the
         // existing 1000-meter offset converted to kilometers.
-        float minSunIntensity = 2.248;
+        float minSunIntensity = 1.248;
 
         sunStrength = max(sunStrength, minSunIntensity); // This allows for the sun to have an effect on the sky even after sunset
         
         // Calculate nighttime indirect boost separately - only applied to indirect contribution, not sky rendering
         
-        float3 worldPos = float3(0,100,0);
+        float3 worldPos = float3(0,500,0);
         float3 rayOriginKm = worldPos * 0.001;
 
         // Stars and the moon disc are tiny and very bright. A glossy or diffuse bounce finds them only by
@@ -406,29 +479,23 @@
             float2 XiDiffuse = NextFloat2(rng);
             
 
-                #if ENABLE_RAY_RECONSTRUCTION && RR_BLUE_NOISE_SPECULAR
+            #if ENABLE_RAY_RECONSTRUCTION && RR_BLUE_NOISE_SPECULAR
                 if (rrBlueNoiseActive())
-                    Xi = SampleSTBN2(g_rrPixel + uint2(31u, 89u), uint(bounceCount), 0u);
-                #endif
+                Xi = SampleSTBN2(g_rrPixel + uint2(31u, 89u), uint(bounceCount), 0u);
+            #endif
 
             #if ENABLE_RAY_RECONSTRUCTION && RR_BLUE_NOISE_SPECULAR
                 if (rrBlueNoiseActive())
-                    XiSpec = SampleSTBN2(g_rrPixel + uint2(73u, 151u), uint(bounceCount), 0u);
+                XiSpec = SampleSTBN2(g_rrPixel + uint2(73u, 151u), uint(bounceCount), 0u);
             #endif
             
             #if ENABLE_RAY_RECONSTRUCTION && RR_BLUE_NOISE_DIFFUSE
                 if (rrBlueNoiseActive())
-                    XiDiffuse = SampleSTBN2(g_rrPixel, uint(bounceCount), 0u);
+                XiDiffuse = SampleSTBN2(g_rrPixel, uint(bounceCount), 0u);
             #endif
             float3 sunDir =  inEnd ? END_SUN_DIRECTION : getTrueDirectionToSun();
-            float3 moonDir = -sunDir;
-
-            float sunFade = saturate(sunDir.y);
-            float moonFade = saturate(moonDir.y);
-
-            float3 mainLightDir = sunFade > 0.0 ? sunDir : moonDir;
-            mainLightDir =  mainLightDir;
-            float3 endTwinSunDir = END_TWIN_SUN_DIRECTION;
+            float3 moonDir = inEnd ? -sunDir : getTrueDirectionToMoon();
+            float sunWeight = SunBlendWeight(sunDir);
             float3 direction = normalize(rayState.rayDesc.Direction);
             float3 geometryPosition = surfaceInfo.position;
             float3 geometryPreviousPosition = surfaceInfo.prevPosition;
@@ -446,8 +513,6 @@
             bool isCloud = objectInstance.flags & kObjectInstanceFlagClouds;
             if (hitInfo.materialType == MATERIAL_TYPE_OPAQUE || hitInfo.materialType == MATERIAL_TYPE_ALPHA_TEST) surfaceInfo.alpha = 1;
 
-            float NdotL = max(dot(surfaceInfo.normal, mainLightDir),0.0001);
-
             float3 nextDirection;
             float lobeRoughness = 1.0f; // diffuse unless a reflection or refraction lobe is picked below
             float3 transmission = 1.0; // Initialize transmission - tracks how much light passes through the surface
@@ -458,7 +523,7 @@
             // squared roughness for brdf calculations
             // Path regularization: after a rough bounce, a glossy lobe is widened to cut glossy-to-glossy fireflies
             if (ROUGHNESS_REGULARIZATION > 0.0 && bounceCount > 0 && hitInfo.materialType != MATERIAL_TYPE_WATER && hitInfo.materialType != MATERIAL_TYPE_ALPHA_BLEND)
-                surfaceInfo.roughness = max(surfaceInfo.roughness, ROUGHNESS_REGULARIZATION * rayState.lobeRoughness);
+            surfaceInfo.roughness = max(surfaceInfo.roughness, ROUGHNESS_REGULARIZATION * rayState.lobeRoughness);
             float roughness = max(surfaceInfo.roughness * surfaceInfo.roughness, 0.0); 
             // normal flipping 
             if(dot(ng,V) < 0.0)
@@ -536,10 +601,19 @@
             // SSS takes a bit of diffuse energy
             // With the new random-walk model this likely doesnt need to be as harsh of a cutoff anymore
             // TODO: MAKE MAX PROBABILITY SETTING 
-            float sssMaxProb =  saturate(surfaceInfo.subsurface);
-            float sssProbability = isSSSVolume ? (1.0 - specularProbability) * sssMaxProb : 0.0;
+            float sssMaxProb = saturate(surfaceInfo.subsurface);
+            float rrSSSAmount = 0.0;
+            #if ENABLE_RAY_RECONSTRUCTION && RR_APPROXIMATE_SSS
+                if (g_rrActive && isSSSVolume) rrSSSAmount = sssMaxProb;
+            #endif
+            float rrSSSNormalization = rrSSSAmount > 0.0 ? DisneySSSNormalization(dot(N, V), surfaceInfo.roughness) : 1.0;
+            #if DISABLE_SSS_RANDOM_WALK
+                float sssEnergyFraction = 0.0;
+            #else
+                float sssEnergyFraction = isSSSVolume ? sssMaxProb - rrSSSAmount : 0.0;
+            #endif
+            float sssProbability = (1.0 - specularProbability) * sssEnergyFraction;
             float diffuseProbability = isTransparentSurface ? 0.0f : max((1.0 - specularProbability - sssProbability), 1e-4);
-            float sssEnergyFraction = isSSSVolume ? sssMaxProb : 0.0;
             float diffuseEnergyScale = 1.0 - sssEnergyFraction;
             float directDiffuseWeight = isTransparentSurface
             ? max((1.0f - specularProbability) * surfaceInfo.alpha, 1e-4)
@@ -562,7 +636,7 @@
                 // Update other ray properties
                 rayState.distance = saturate(hitInfo.rayT);
                 rayState.motion = surfaceInfo.position - surfaceInfo.prevPosition;
-                if (bounceCount > 1) return;
+                //if (bounceCount > 1) return;
                 
             }
             else
@@ -653,26 +727,30 @@
                     
                     lobeRoughness = surfaceInfo.roughness;
                 }
-                else if (Xi.x < specularProbability + sssProbability)
-                {
-                    
-                    nextDirection = CosineHemisphereSampling(NextFloat2(rng), -ng);
-                    float3 sssBoundaryWeight = (1.0 - kS) * (1.0 - surfaceInfo.metalness) * sssEnergyFraction;
-                    rayColor *= sssBoundaryWeight / sssProbability;
-                    rayState.inSSSMedium = true;
+                #if !DISABLE_SSS_RANDOM_WALK
+                    else if (Xi.x < specularProbability + sssProbability)
+                    {
+                        // Use a diffuse boundary transition instead of Snell refraction.
+                        // The cosine factor cancels the cosine-hemisphere directional PDF.
+                        nextDirection = CosineHemisphereSampling(NextFloat2(rng), -ng);
+                        float3 sssBoundaryWeight = (1.0 - kS) * (1.0 - surfaceInfo.metalness) * sssEnergyFraction;
+                        rayColor *= sssBoundaryWeight / sssProbability;
+                        rayState.inSSSMedium = true;
 
-                    // Chiang et al. (2016) fit for apparent to single-scattering albedo.
-                    float3 apparentColor = saturate(surfaceInfo.color);
-                    float3 singleScatteringAlbedo = 1.0 - exp(-5.09406 * apparentColor+ 2.61188 * apparentColor * apparentColor- 4.31805 * apparentColor * apparentColor * apparentColor);
-                    
-                    rayState.sssSigmaT = 1.0 / (sssDistance * max(singleScatteringAlbedo, 0.05));
-                    rayState.sssSigmaS = rayState.sssSigmaT * singleScatteringAlbedo;
-                    rayState.sssMediumThickness = isAlphaTest ? 0.1 : 0.0;
-                    rayState.sssSlabOrigin = surfaceInfo.position;
-                    rayState.sssSlabNormal = -ng;
-                    rayState.sssSlabInstance = hitInfo.objectInstanceIndex;
-                    rayState.sssSlabQuad = hitInfo.primitiveId / 2;
-                }
+                        // Chiang et al. (2016) fit for apparent to single-scattering albedo.
+                        float3 apparentColor = saturate(surfaceInfo.color);
+                        float3 singleScatteringAlbedo = 1.0 - exp(-5.09406 * apparentColor+ 2.61188 * apparentColor * apparentColor- 4.31805 * apparentColor * apparentColor * apparentColor);
+                        // Near-constant scattering with stronger absorption in dark channels.
+                        rayState.sssSigmaT = 1.0 / (sssDistance * max(singleScatteringAlbedo, 0.05));
+                        rayState.sssSigmaS = rayState.sssSigmaT * singleScatteringAlbedo;
+                        rayState.sssMediumThickness = isAlphaTest ? 0.1 : 0.0;
+                        rayState.sssSlabOrigin = surfaceInfo.position;
+                        rayState.sssSlabNormal = -ng;
+                        rayState.sssSlabInstance = hitInfo.objectInstanceIndex;
+                        rayState.sssSlabQuad = hitInfo.primitiveId / 2;
+                    }
+                #endif
+                
                 else
                 { 
                     #if DIFFUSE_METHOD == 1
@@ -699,6 +777,8 @@
                         float3 rho = surfaceInfo.color * (1.0 - surfaceInfo.metalness);
                         float3 F = fresnelSchlick(LdotH, surfaceInfo.F0);
                         float3 diffuseBRDF = (1.0 - F) * f_EON(rho, surfaceInfo.roughness, wi_local, wo_local, USE_ACCURATE_DIFFUSE_BRDF) * diffuseEnergyScale; 
+                        if (rrSSSAmount > 0.0)
+                        diffuseBRDF = EvaluateRRSSSDiffuse(N, nextDirection, V, rho, surfaceInfo.roughness, F0, rrSSSAmount, rrSSSNormalization);
                         
                         float3 weight_d = ((diffuseBRDF * NdotL_d) / (localDiffusePdf * max(diffuseProbability, 1e-4))); 
 
@@ -707,29 +787,51 @@
                         nextDirection = CosineHemisphereSampling(XiDiffuse, N); 
                         float3 diffuseWeight = diffuseBRDFHammonConserving(N, nextDirection, V, surfaceInfo.color, surfaceInfo.metalness,surfaceInfo.roughness, surfaceInfo.F0, 1.0 - diffuseProbability);
                         diffuseWeight *= diffuseEnergyScale;
+                        if (rrSSSAmount > 0.0)
+                        {
+                            float NdotL = max(dot(N, nextDirection), 0.0);
+                            float3 rho = surfaceInfo.color * (1.0 - surfaceInfo.metalness);
+                            diffuseWeight = EvaluateRRSSSDiffuse(N, nextDirection, V, rho, surfaceInfo.roughness, F0, rrSSSAmount, rrSSSNormalization) *
+                            NdotL / (max(PDF_CosineHemisphere(NdotL), 1e-8) * max(diffuseProbability, 1e-4));
+                        }
                         rayColor *= diffuseWeight;
                     #else
                         // Default to Lambertian if no method is specified
                         nextDirection = CosineHemisphereSampling(XiDiffuse, N); 
                         float3 diffuseWeight = diffuseBRDFLambert(N, nextDirection, V, surfaceInfo.color, surfaceInfo.metalness,surfaceInfo.roughness, surfaceInfo.F0, 1.0 - diffuseProbability);
                         diffuseWeight *= diffuseEnergyScale;
+                        if (rrSSSAmount > 0.0)
+                        {
+                            float NdotL = max(dot(N, nextDirection), 0.0);
+                            float3 rho = surfaceInfo.color * (1.0 - surfaceInfo.metalness);
+                            diffuseWeight = EvaluateRRSSSDiffuse(N, nextDirection, V, rho, surfaceInfo.roughness, F0, rrSSSAmount, rrSSSNormalization) *
+                            NdotL / (max(PDF_CosineHemisphere(NdotL), 1e-8) * max(diffuseProbability, 1e-4));
+                        }
                         rayColor *= diffuseWeight;
                     #endif  
                     
                 }
 
                 float sunRadius = inEnd ? END_SUN_RADIUS : SUN_RADIUS;
-                float4 sunColor = GetMainDirectLightColor(surfaceInfo.position, mainLightDir, rng);
-                float sunEv = GetMainSurfaceLightIntensity(sunColor);
-                DirectLight light = sampleDirectLightData(mainLightDir, sunColor.rgb, sunEv, sunRadius, true, surfaceInfo, geometryPosition, N, ng, V, directDiffuseWeight, rng, inWater, false, ShadowJitterXi(rng, uint2(97u, 19u), uint(bounceCount), 0u));
-                totalRadiance +=  light.radiance;
+                for (int lightIndex = 0; lightIndex < 2; ++lightIndex)
+                {
+                    bool isMoon = lightIndex == 1;
+                    float lightWeight = isMoon ? 1.0 - sunWeight : sunWeight;
+                    if (lightWeight <= 0.0) continue;
+                    float3 lightDirection = isMoon ? moonDir : sunDir;
+                    float4 lightColor = GetCelestialDirectLightColor(surfaceInfo.position, lightDirection, isMoon, rng);
+                    if (!any(lightColor.rgb > 0.0)) continue;
+                    float lightIntensity = GetMainSurfaceLightIntensity(lightColor);
+                    DirectLight light = sampleDirectLightData(lightDirection, lightColor.rgb, lightIntensity, sunRadius, true, surfaceInfo, geometryPosition, N, ng, V, directDiffuseWeight, rrSSSAmount, rrSSSNormalization, rng, inWater, false, ShadowJitterXi(rng, uint2(97u, 19u), uint(bounceCount), 0u));
+                    totalRadiance += lightWeight * light.radiance;
+                }
 
                 #if USE_END_TWIN_SUNS
                     // sample the twin sun direction for the end
                     if(inEnd)
                     {
                         float twinSunEV = 1.0 * exp2(END_TWIN_SUN_INTENSITY);
-                        DirectLight twinSunLight = sampleDirectLightData(END_TWIN_SUN_DIRECTION, END_TWIN_SUN_COLOR, twinSunEV, END_TWIN_SUN_RADIUS, true, surfaceInfo, geometryPosition, N, ng, V, directDiffuseWeight, rng, inWater, true, ShadowJitterXi(rng, uint2(173u, 61u), uint(bounceCount), 0u));
+                        DirectLight twinSunLight = sampleDirectLightData(END_TWIN_SUN_DIRECTION, END_TWIN_SUN_COLOR, twinSunEV, END_TWIN_SUN_RADIUS, true, surfaceInfo, geometryPosition, N, ng, V, directDiffuseWeight, rrSSSAmount, rrSSSNormalization, rng, inWater, true, ShadowJitterXi(rng, uint2(173u, 61u), uint(bounceCount), 0u));
                         totalRadiance += twinSunLight.radiance;
                     }
                     
@@ -770,7 +872,7 @@
                         float candidateXi = NextFloat(rng);
                         #if ENABLE_RAY_RECONSTRUCTION && RR_BLUE_NOISE_SUN
                             if (rrBlueNoiseActive())
-                                candidateXi = SampleSTBN2(g_rrPixel + uint2(109u, 17u), uint(bounceCount), candidate).x;
+                            candidateXi = SampleSTBN2(g_rrPixel + uint2(109u, 17u), uint(bounceCount), candidate).x;
                         #endif
                         uint candidateIndex = min(uint(candidateXi * lightCount), lightCount - 1u);
                         LightInfo candidateLight = inputLightsBuffer[candidateIndex];
@@ -843,6 +945,8 @@
                             #else
                                 lightDiffuse = (1.0 - lightFresnel) * diffuseColor / PI;
                             #endif
+                            if (rrSSSAmount > 0.0)
+                            lightDiffuse = EvaluateRRSSSDiffuse(N, lightDirection, V, diffuseColor, surfaceInfo.roughness, F0, rrSSSAmount, rrSSSNormalization);
                             float3 lightBRDF = lightDiffuse * directDiffuseWeight + lightSpecular;
 
                             RayDesc lightShadowRay;
@@ -878,7 +982,7 @@
                     }
                 }
                 
-                if (dot(nextDirection, ng) < 0.0 && (isTransparentSurface || isSSSVolume)) ng = -ng;
+                if (dot(nextDirection, ng) < 0.0 && (isTransparentSurface || (isSSSVolume && !DISABLE_SSS_RANDOM_WALK))) ng = -ng;
 
 
                 float3 surfaceMotion = surfaceInfo.position - surfaceInfo.prevPosition;
@@ -896,9 +1000,10 @@
                 rayState.motion += surfaceMotion;
             }
             
+            
             // Enchantment Glint (unlit effect)
             if (objectInstance.flags & kObjectInstanceFlagGlint)
-            totalRadiance += (sin(3.0 * g_view.time) * 0.5 + 0.5) * (float3(077, 23, 255) / 255.0);
+            totalRadiance += (sin(3.0 * g_view.time) * 0.5 + 0.5) * LinearSRGBToACEScg(float3(077, 23, 255) / 255.0);
 
             rayState.color += rayState.ApplyThroughput(totalRadiance);
             rayState.throughput *= rayColor ;
@@ -908,18 +1013,26 @@
         #endif
     }
 
-    float3 SampleFogDirectRadiance(float3 position, float3 direction, float3 lightDirection,
+    float3 SampleFogDirectRadiance(float3 position, float3 direction, float3 sunDirection, float3 moonDirection, float sunWeight,
     float dropletSize, float3 sigmaT, bool hitWater, PathRNG rng)
     {
         float sunRadius = inEnd ? END_SUN_RADIUS : SUN_RADIUS;
-        float4 sunColor = GetMainDirectLightColor(position, lightDirection, rng);
-        float sunEv = inEnd ? 16.3 * exp2(sunColor.a) : 0.3 * exp2(sunColor.a * SUN_INTENSITY);
-        DirectLight light = sampleVolumetricDirectLightData(lightDirection, sunColor.rgb, sunEv,
-        sunRadius, true, position, direction, rng, hitWater, false, sigmaT, false);
-
-
         float gHG, gD, alpha, draineWeight;
         GetApproximateMieParameters(5, gHG, gD, alpha, draineWeight);
+        float3 celestialRadiance = 0.0;
+        for (int lightIndex = 0; lightIndex < 2; ++lightIndex)
+        {
+            bool isMoon = lightIndex == 1;
+            float lightWeight = isMoon ? 1.0 - sunWeight : sunWeight;
+            if (lightWeight <= 0.0) continue;
+            float3 lightDirection = isMoon ? moonDirection : sunDirection;
+            float4 lightColor = GetCelestialDirectLightColor(position, lightDirection, isMoon, rng);
+            if (!any(lightColor.rgb > 0.0)) continue;
+            float lightIntensity = inEnd ? 16.3 * exp2(lightColor.a) : 0.3 * exp2(lightColor.a * SUN_INTENSITY);
+            DirectLight light = sampleVolumetricDirectLightData(lightDirection, lightColor.rgb, lightIntensity, sunRadius, true, position, direction, rng, hitWater, false, sigmaT, false, true);
+            celestialRadiance += lightWeight * light.radiance *
+            PhaseApproximateMie(dot(direction, light.direction), gHG, gD, alpha, draineWeight);
+        }
         float3 twinSunRadiance = 0.0;
         #if USE_END_TWIN_SUNS
             if (inEnd)
@@ -927,12 +1040,12 @@
                 float4 twinSunColor = float4(END_TWIN_SUN_COLOR, END_TWIN_SUN_INTENSITY);
                 float twinSunEv = 16.3 * exp2(twinSunColor.a);
                 DirectLight twinSunLight = sampleVolumetricDirectLightData(END_TWIN_SUN_DIRECTION, twinSunColor.rgb, twinSunEv,
-                END_TWIN_SUN_RADIUS, true, position, direction, rng, hitWater, false, sigmaT, true);
+                END_TWIN_SUN_RADIUS, true, position, direction, rng, hitWater, false, sigmaT, true, true);
                 twinSunRadiance = twinSunLight.radiance * PhaseApproximateMie(dot(direction, twinSunLight.direction), gHG, gD, alpha, draineWeight);
             }
         #endif
 
-        return light.radiance * PhaseApproximateMie(dot(direction, light.direction), gHG, gD, alpha, draineWeight) + twinSunRadiance;
+        return celestialRadiance + twinSunRadiance;
     }
 
     float3 RenderRay(RayDesc rayDesc, out float outputDistance, out float3 outputMotion, in float2 pixelPos, inout float firstHitDist)
@@ -953,21 +1066,18 @@
         float3 primaryMotion = 0.0;
 
         float3 sunDir =  inEnd ? END_SUN_DIRECTION : getTrueDirectionToSun();
-        float3 moonDir = -sunDir;
+        float3 moonDir = inEnd ? -sunDir : getTrueDirectionToMoon();
+        float sunWeight = SunBlendWeight(sunDir);
 
-        float sunFade = saturate(sunDir.y);
-        float moonFade = saturate(moonDir.y);
-
-        float3 mainLightDir = sunFade > 0.0 ? sunDir : moonDir;
-        mainLightDir = mainLightDir;
-        float3 endTwinSunDir = END_TWIN_SUN_DIRECTION;
-
-        for (int i = 0; i < MAX_BOUNCES; i++)
+        int i = 0;
+        int sssSteps = 0;
+        for (uint pathStep = 0; i < MAX_BOUNCES || rayState.inSSSMedium; ++pathStep)
         {
+            bool wasInSSSMedium = rayState.inSSSMedium;
             uint baseSeed = uint(pixelPos.x) + uint(pixelPos.y) * g_view.renderResolution.x;
             baseSeed ^= g_view.frameCount * 0x9E3779B9u;
-            baseSeed ^= uint(i) * 0x85EBCA6Bu;
-            rng.state = PCG_Hash(uint3(baseSeed, g_view.frameCount, uint(i)));
+            baseSeed ^= pathStep * 0x85EBCA6Bu;
+            rng.state = PCG_Hash(uint3(baseSeed, g_view.frameCount, pathStep));
             // Only the camera ray needs opaque triangles exposed as candidates for back-face rejection.
             uint rayFlags = RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
             if (i == 0) rayFlags |= RAY_FLAG_FORCE_NON_OPAQUE;
@@ -977,7 +1087,7 @@
                 HitInfo hitInfo = GetCandidateHitInfo(q);
                 
                 if (!(i == 0 && hitInfo.materialType == MATERIAL_TYPE_OPAQUE && !hitInfo.frontFacing) &&
-                    AlphaTestHitLogic(hitInfo))
+                AlphaTestHitLogic(hitInfo))
                 {
                     q.CommitNonOpaqueTriangleHit();
                 }
@@ -990,10 +1100,11 @@
                 HitInfo hitInfo = GetCommittedHitInfo(q);
                 surface = hitInfo.rayT;
             }
-            rrNoteBounceDistance(i, hitSurface, surface); // DLSS Ray Reconstruction: hit distances (RayReconstruction.hlsl)
+            if (!wasInSSSMedium) rrNoteBounceDistance(i, hitSurface, surface); // DLSS Ray Reconstruction: hit distances (RayReconstruction.hlsl)
 
             if (rayState.inSSSMedium)
             {
+                ++sssSteps;
                 float slabExit = rayState.rayDesc.TMax;
                 float3 slabExitNormal = 0.0;
                 if (rayState.sssMediumThickness > 0.0)
@@ -1036,6 +1147,7 @@
                 if (scattered)
                 {
                     rayState.throughput *= transmittance * rayState.sssSigmaS / distancePdf;
+                    if (sssSteps >= 1) break;
                     float3 scatterPos = rayState.rayDesc.Origin + rayState.rayDesc.Direction * (start + distance);
                     rayState.rayDesc.Direction = SampleUniformSphere(NextFloat2(rng));
                     rayState.lobeRoughness = 1.0;
@@ -1099,10 +1211,27 @@
                     }
 
                     float sunRadius = inEnd ? END_SUN_RADIUS : SUN_RADIUS;
-                    float4 sunColor = GetMainDirectLightColor(exitPos, mainLightDir, rng);
-                    float sunEv = GetMainSurfaceLightIntensity(sunColor);
-                    DirectLight exitLight = sampleVolumetricDirectLightData(mainLightDir, sunColor.rgb, sunEv, sunRadius, true, exitPos, exitNormal, rng, rayState.hitWater, false, 0.0, false);
-                    rayState.color += rayState.ApplyThroughput(exitLight.radiance * (max(dot(exitNormal, exitLight.direction), 0.0) / PI));
+                    for (int lightIndex = 0; lightIndex < 2; ++lightIndex)
+                    {
+                        bool isMoon = lightIndex == 1;
+                        float lightWeight = isMoon ? 1.0 - sunWeight : sunWeight;
+                        if (lightWeight <= 0.0) continue;
+                        float3 lightDirection = isMoon ? moonDir : sunDir;
+                        float4 lightColor = GetCelestialDirectLightColor(exitPos, lightDirection, isMoon, rng);
+                        if (!any(lightColor.rgb > 0.0)) continue;
+                        float lightIntensity = GetMainSurfaceLightIntensity(lightColor);
+                        DirectLight exitLight = sampleVolumetricDirectLightData(lightDirection, lightColor.rgb, lightIntensity, sunRadius, true, exitPos, exitNormal, rng, rayState.hitWater, false, 0.0, false, true);
+                        rayState.color += rayState.ApplyThroughput(lightWeight * exitLight.radiance * (max(dot(exitNormal, exitLight.direction), 0.0) / PI));
+                    }
+                    #if USE_END_TWIN_SUNS
+                        if (inEnd)
+                        {
+                            float twinSunEV = exp2(END_TWIN_SUN_INTENSITY);
+                            DirectLight twinLight = sampleVolumetricDirectLightData(END_TWIN_SUN_DIRECTION, END_TWIN_SUN_COLOR, twinSunEV, END_TWIN_SUN_RADIUS, true, exitPos, exitNormal, rng, rayState.hitWater, false, 0.0, true, false);
+                            rayState.color += rayState.ApplyThroughput(twinLight.radiance * (max(dot(exitNormal, twinLight.direction), 0.0) / PI));
+                        }
+                    #endif
+                    rayState.color += rayState.ApplyThroughput(SampleSSSExitPointLight(exitPos, exitNormal, uint(max(i - 1, 0)), rng));
                     rayState.inSSSMedium = false;
                     rayState.sssMediumThickness = 0.0;
                     rayState.sssSigmaT = 0.0;
@@ -1119,17 +1248,17 @@
             {
                 float volumeStart = rayState.rayDesc.TMin;
                 float volumeExit = rayState.rayDesc.TMax;
-                float3 sigmaS3;
-                float3 sigmaT3;
+                float3 sigmaS3 = 0.0;
+                float3 sigmaT3 = 0.0;
                 float waterDropletSize = WATER_DROPLET_SIZE;
-                if (rayState.inUnderwaterGlass)
+                if (!PathTracedFogEnabled() || rayState.inUnderwaterGlass)
                 {
                     volumeStart = volumeExit;
                 }
                 else if (rayState.hitWater)
                 {
-                    sigmaT3 = max(getMediaExtinction(MEDIA_TYPE_WATER).rgb, 0.0);
-                    sigmaS3 = min(float3(0.01, 0.04, 0.065), sigmaT3);
+                    sigmaT3 = max(LinearSRGBToACEScg(getMediaExtinction(MEDIA_TYPE_WATER).rgb), 0.0);
+                    sigmaS3 = min(LinearSRGBToACEScg(float3(0.01, 0.04, 0.065)), sigmaT3);
                     waterDropletSize = 16;
                 }
                 else if (!DISABLE_PATH_TRACED_FOG_EXCEPT_WATER)
@@ -1162,10 +1291,18 @@
                     sigmaT3,
                     float3(0.0125, 0.0125, 0.0125),
                     getBiomeAdjustedRainLevel());
+                    sigmaS3 = max(LinearSRGBToACEScg(sigmaS3), 0.0);
+                    sigmaT3 = max(LinearSRGBToACEScg(sigmaT3), 0.0);
                 }
                 else
                 {
                     volumeStart = volumeExit;
+                }
+
+                if(rayState.hitWater)
+                {
+                    // basic beers law absorption for a performant water solution for now
+                    rayState.throughput *= calcTransmittance(q.CandidateTriangleRayT(), getMediaExtinction(MEDIA_TYPE_WATER).rgb); 
                 }
 
                 float tEnd = min(surface, volumeExit);
@@ -1198,7 +1335,7 @@
                                 float directDistanceSample = NextFloat(directRng);
                                 #if RR_BLUE_NOISE_FOG
                                     if (rrBlueNoiseActive())
-                                        directDistanceSample = SampleSTBN2(g_rrPixel + uint2(211u, 101u), uint(i), 0u).x;
+                                    directDistanceSample = SampleSTBN2(g_rrPixel + uint2(211u, 101u), uint(i), 0u).x;
                                 #endif
                                 float distance = SampleHeightFogDistance(volumeOrigin, rayState.rayDesc.Direction,
                                 segmentLength, extinction, directDistanceSample * scatterProbability);
@@ -1209,7 +1346,7 @@
                                     float3 sigmaT = sigmaT3 * density;
                                     float3 scatterWeight = sigmaS3 * density / max(sigmaT, 1e-6f);
                                     rayState.color += rayState.ApplyThroughput(scatterProbability * scatterWeight *
-                                    SampleFogDirectRadiance(position, rayState.rayDesc.Direction, mainLightDir,
+                                    SampleFogDirectRadiance(position, rayState.rayDesc.Direction, sunDir, moonDir, sunWeight,
                                     waterDropletSize, sigmaT, false, directRng));
                                 }
                             }
@@ -1226,7 +1363,7 @@
                             float distanceSample = NextFloat(rng);
                             #if ENABLE_RAY_RECONSTRUCTION && RR_BLUE_NOISE_FOG
                                 if (rrBlueNoiseActive())
-                                    distanceSample = SampleSTBN2(g_rrPixel + uint2(151u, 53u), uint(i), 0u).x;
+                                distanceSample = SampleSTBN2(g_rrPixel + uint2(151u, 53u), uint(i), 0u).x;
                             #endif
                             distance = -log(max(1.0f - distanceSample, 1e-7f)) / sampledSigmaT;
                         }
@@ -1266,7 +1403,7 @@
                                 float xi = NextFloat(rng);
                                 #if ENABLE_RAY_RECONSTRUCTION && RR_BLUE_NOISE_FOG
                                     if (rrBlueNoiseActive() && step == 0)
-                                        xi = SampleSTBN2(g_rrPixel + uint2(151u, 53u), uint(i), 0u).x;
+                                    xi = SampleSTBN2(g_rrPixel + uint2(151u, 53u), uint(i), 0u).x;
                                 #endif
                                 xi = max(xi, 1e-6f);
                                 t += -log(xi) / majorant;
@@ -1327,7 +1464,7 @@
                     if (!samplePrimaryFogDirect)
                     {
                         rayState.color += rayState.ApplyThroughput(scatterWeight *
-                        SampleFogDirectRadiance(scatterPos, rayState.rayDesc.Direction, mainLightDir,
+                        SampleFogDirectRadiance(scatterPos, rayState.rayDesc.Direction, sunDir, moonDir, sunWeight,
                         waterDropletSize, sigmaT, rayState.hitWater, rng));
                     }
                     float phasePdf;
@@ -1388,10 +1525,17 @@
             }
 
             rrNoteBounceLobe(i, rayState.lobeRoughness, rayState.rayDesc.Origin, rayState.inSSSMedium); // DLSS Ray Reconstruction: hit distances (RayReconstruction.hlsl)
+            if (!wasInSSSMedium)
+            {
+                ++i;
+                if (rayState.inSSSMedium) sssSteps = 0;
+            }
+            
+           
             
             
             // Russian Roullete
-            if (i > 1)
+            if ((wasInSSSMedium ? i : i - 1) > 1)
             {
                 float p = rayState.MaxThroughput();
                 p = min(p, 0.95f);
@@ -1411,6 +1555,9 @@
         outputDistance = primaryDistance;
         firstHitDist = primaryDistance;
         outputMotion = primaryMotion;
+
+
+            
         return rayState.color;
     }
 #endif

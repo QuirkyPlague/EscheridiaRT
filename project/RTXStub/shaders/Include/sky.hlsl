@@ -3,7 +3,7 @@
 
     #include "settings.hlsl"
     #include "Util.hlsl"
-    #include "fog.hlsl"
+
 
     float Rayleigh(float mu) {
         return 3.0 * (1.0 + mu * mu) / (16.0 * PI);
@@ -17,6 +17,191 @@
         return getTrueDirectionToSun().y > 0.0 ? NOON_SUN_COLOR : MOON_COLOR;  
     }
 
+
+    
+    bool RaySphereIntersect(float3 rayOrig, float3 rayDir, float sphereRad, out float t0, out float t1)
+    {
+        t0 = 0.0f; t1 = 0.0f;
+        float b = dot(rayOrig, rayDir);
+        float c = dot(rayOrig, rayOrig) - (sphereRad * sphereRad);
+        float d = b * b - c;
+        if (d < 0.0f) return false;
+        float sqrtD = sqrt(max(d, 0.0f));
+        t0 = -b - sqrtD;
+        t1 = -b + sqrtD;
+        return true;
+    }
+
+        // Ok im gonna keep it a buck 50 here, this shit was ai generated
+    // This also goes for SampleHeightDensity() below it
+    // I have no clue how it works aside from the provided comments 
+    // From what it told me its basically like a binary search to get proper height intersection from the resource pack values
+    // Probably gonna remove this to do height based on delta tracking and pass in resource pack values for that instead
+    float IntegrateHeightDensity(
+    float3 origin,
+    float3 direction,
+    float t0,
+    float t1)
+    {
+        float scale = g_view.heightToFogScale;
+        float bias  = g_view.heightToFogBias;
+
+        // Height fog disabled for underwater camera.
+        if (g_view.cameraIsUnderWater)
+        return t1 - t0;
+
+        float dy = direction.y;
+
+        // Horizontal ray: density is constant.
+        if (abs(scale * dy) < 1e-6)
+        {
+            float density = saturate(origin.y * scale + bias);
+            return (t1 - t0) * density;
+        }
+
+        // Density at t is:
+        //
+        // d(t) = saturate(a*t + b)
+        //
+        float a = scale * dy;
+        float b = origin.y * scale + bias;
+
+        // Integral of saturate(a*t + b).
+        //
+        // F(t) is the antiderivative.
+        
+
+        // This nested-function form may not be accepted by your shader compiler,
+        // so the implementation below is the compiler-safe version.
+        float x0 = a * t0 + b;
+        float x1 = a * t1 + b;
+
+        // If both endpoints are in the same clamped region,
+        // we can handle it directly.
+        if (x0 <= 0.0 && x1 <= 0.0)
+        return 0.0;
+
+        if (x0 >= 1.0 && x1 >= 1.0)
+        return t1 - t0;
+
+        // Split the interval at density transitions.
+        float result = 0.0;
+
+        float ta = t0;
+        float tb = t1;
+
+        // Collect transition points.
+        float tZero = -b / a;
+        float tOne  = (1.0 - b) / a;
+
+        float cuts[4];
+        int count = 0;
+
+        cuts[count++] = t0;
+
+        if (tZero > t0 && tZero < t1)
+        cuts[count++] = tZero;
+
+        if (tOne > t0 && tOne < t1)
+        cuts[count++] = tOne;
+
+        cuts[count++] = t1;
+
+        // Sort transition points.
+        for (int i = 1; i < count; ++i)
+        {
+            float v = cuts[i];
+            int j = i - 1;
+
+            while (j >= 0 && cuts[j] > v)
+            {
+                cuts[j + 1] = cuts[j];
+                --j;
+            }
+
+            cuts[j + 1] = v;
+        }
+
+        for (int i = 0; i < count - 1; ++i)
+        {
+            float l = cuts[i];
+            float r = cuts[i + 1];
+
+            float mid = 0.5 * (l + r);
+            float density = saturate(a * mid + b);
+
+            if (density <= 0.0)
+            continue;
+
+            if (density >= 1.0)
+            {
+                result += r - l;
+            }
+            else
+            {
+                result +=
+                0.5 * a * (r * r - l * l) +
+                b * (r - l);
+            }
+        }
+
+        return result;
+    }
+    float SampleHeightFogDistance(
+    float3 origin,
+    float3 direction,
+    float tEnd,
+    float sigmaT,
+    float random)
+    {
+        float target =
+        -log(max(1.0 - random, 1e-6));
+
+        float totalOpticalDepth =
+        sigmaT *
+        IntegrateHeightDensity(
+        origin,
+        direction,
+        0.0,
+        tEnd);
+
+        // No interaction before tEnd.
+        if (target >= totalOpticalDepth)
+        return tEnd + 1.0;
+
+        float lo = 0.0;
+        float hi = tEnd;
+
+        // Invert integrated optical depth.
+        for (int i = 0; i < 16; ++i)
+        {
+            float mid = 0.5 * (lo + hi);
+
+            float opticalDepth =
+            sigmaT *
+            IntegrateHeightDensity(
+            origin,
+            direction,
+            0.0,
+            mid);
+
+            if (opticalDepth < target)
+            lo = mid;
+            else
+            hi = mid;
+        }
+
+        return 0.5 * (lo + hi);
+    }
+
+       float3 SampleUniformSphere(float2 xi)
+    {
+        float z = 1.0 - 2.0 * xi.x;
+        float r = sqrt(max(0.0, 1.0 - z * z));
+        float phi = 2.0 * PI * xi.y;
+        return float3(r * cos(phi), r * sin(phi), z);
+    }
+    
 
     // Maps a 3D vector to 2D UV coordinates on an unwrapped cross/box layout
     float2 CubeToUV(float3 r, float2 uvScale)
@@ -75,7 +260,7 @@
     static const float  H_RAYLEIGH   =  inEnd ? 20.55f : 8.0f;
     static const float  H_MIE        = inEnd ? 1.7f : 1.2f;
 
-    static const float3 BETA_RAYLEIGH = float3(5.202f, 13.558f, 24.100f) * 1e-3f;
+    static const float3 BETA_RAYLEIGH = float3(4.202f, 13.558f, 26.100f) * 1e-3f;
     static const float3 END_RAYLEIGH = float3(5.32f, 1.26f, 28.56f) * 1e-3f;
     static const float3 RAIN_RAYLEIGH = float3(33.202f, 33.558f, 33.900f) * 1e-3f;
 
@@ -84,7 +269,7 @@
 
     // Ozone absorption (Chappuis band) - keep the same color tint and scale as the older
     // tuned values, but in the analytic km-based model.
-    static const float3 BETA_OZONE_ABSORPTION = float3(0.00225f, 0.00145f, 0.00010f);
+    static const float3 BETA_OZONE_ABSORPTION = float3(0.00225f, 0.00145f, 0.000210f);
 
 
     // [PRE99], see also https://www.desmos.com/calculator/giz0uiar7k
@@ -172,7 +357,7 @@
     }
 
     // Low-sample direct transmittance (replaces Hillaire's Transmittance LUT)
-    float3 EvaluateAnalyticTransmittance(float3 pos, float3 sunDir, float perPixelNoise)
+    float3 EvaluateAnalyticTransmittanceImpl(float3 pos, float3 sunDir, float perPixelNoise, bool checkGround)
     {
         sunDir = safeNormalize(sunDir, float3(0.0f, 1.0f, 0.0f));
         perPixelNoise = saturate(perPixelNoise);
@@ -184,7 +369,7 @@
         
         // Intersect the ground for planet shadowing
         float groundNear, groundFar;
-        if (RaySphereIntersect(pos, sunDir, EARTH_RADIUS, groundNear, groundFar)&& groundFar > 0.0001f && groundNear < t1)
+        if (checkGround && RaySphereIntersect(pos, sunDir, EARTH_RADIUS, groundNear, groundFar)&& groundFar > 0.0001f && groundNear < t1)
         {
             return float3(0.0, 0.0, 0.0);
         }
@@ -206,6 +391,53 @@
             accumOpticalDepth += GetExtinction(dR, dM, dO) * stepLen;
         }
         return exp(-accumOpticalDepth);
+    }
+
+    float3 EvaluateAnalyticTransmittance(float3 pos, float3 sunDir, float perPixelNoise)
+    {
+        return EvaluateAnalyticTransmittanceImpl(pos, sunDir, perPixelNoise, true);
+    }
+
+    float3 EvaluateSunDiscTransmittance(float3 pos, float3 sunDir, float perPixelNoise)
+    {
+        #if SUN_DISC_GROUND_VISIBILITY
+            float radius = SUN_RADIUS;
+            float distanceFromCenter = length(pos);
+            if (!inEnd && radius > 1e-6f && distanceFromCenter > EARTH_RADIUS && distanceFromCenter < ATM_RADIUS)
+            {
+                sunDir = safeNormalize(sunDir, float3(0.0f, 1.0f, 0.0f));
+                float3 up = pos / distanceFromCenter;
+                float sunUp = clamp(dot(up, sunDir), -1.0f, 1.0f);
+                float horizonSin = sqrt(max((distanceFromCenter - EARTH_RADIUS) *
+                    (distanceFromCenter + EARTH_RADIUS), 0.0f)) / distanceFromCenter;
+                if (radius < 1.4f)
+                {
+                    float horizonCos = sqrt(saturate(1.0f - horizonSin * horizonSin));
+                    float centerThreshold = -horizonSin * cos(radius);
+                    float discHeight = horizonCos * sin(radius);
+                    if (sunUp <= centerThreshold - discHeight) return 0.0;
+                    if (sunUp >= centerThreshold + discHeight)
+                        return EvaluateAnalyticTransmittance(pos, sunDir, perPixelNoise);
+                }
+                float sunElevation = asin(sunUp);
+                float horizonElevation = -asin(saturate(horizonSin));
+                float relativeHeight = (sunElevation - horizonElevation) / radius;
+                if (relativeHeight <= -1.0f) return 0.0;
+                if (relativeHeight < 1.0f)
+                {
+                    float chord = sqrt(saturate(1.0f - relativeHeight * relativeHeight));
+                    float visibleArea = acos(-relativeHeight) + relativeHeight * chord;
+                    if (visibleArea <= 1e-6f) return 0.0;
+                    float visibility = visibleArea / PI;
+                    float discCentroid = saturate((2.0f / 3.0f) * chord * chord * chord / visibleArea);
+                    float3 upward = normalize(up - sunUp * sunDir);
+                    float angle = discCentroid * radius;
+                    float3 representativeDir = sunDir * cos(angle) + upward * sin(angle);
+                    return visibility * EvaluateAnalyticTransmittanceImpl(pos, representativeDir, perPixelNoise, false);
+                }
+            }
+        #endif
+        return EvaluateAnalyticTransmittance(pos, sunDir, perPixelNoise);
     }
 
     // Phase Functions
@@ -265,7 +497,7 @@
                     float3 stepTransmittance = exp(-extinction * stepLength);
                     float3 integratedWeight = (1.0 - stepTransmittance) / max(extinction, 1e-6);
                     float3 scattering = dR * rayleighColor + dM * mieCoeff * SKY_MIE_SCATTERING_STRENGTH;
-                    float3 sunTransmittance = EvaluateAnalyticTransmittance(samplePos, sunDir, NextFloat(rng));
+                    float3 sunTransmittance = EvaluateSunDiscTransmittance(samplePos, sunDir, NextFloat(rng));
 
                     // Isotropic Mie avoids rare, extreme forward-lobe samples in this low-sample estimate.
                     float3 source = (dR * rayleighColor * phaseRayleigh +
@@ -284,6 +516,34 @@
             return localScattering * incidentRadiance / (1.0 - scatteringFraction);
         }
     #endif
+
+     float3 GetAtmosphereSunTransmittance(float3 origin, float3 dir, in bool hitWater)
+    {
+        const float ATMOSPHERE_RADIUS = 550.0f;
+
+        float t0, t1;
+        if (!RaySphereIntersect(origin, dir, ATMOSPHERE_RADIUS, t0, t1) || t1 <= 0.0f)
+        return 1.0;
+
+        float3 sigmaT3 =
+        inEnd
+        ? getMediaPrimaryExtinction() * END_FOG_EXTINCTION_INTENSITY
+        : getMediaPrimaryExtinction() * 0.3;
+
+        sigmaT3 = lerp(
+        sigmaT3,
+        float3(0.0125, 0.0125, 0.0125),
+        getBiomeAdjustedRainLevel());
+
+        if(hitWater)
+        {
+            sigmaT3 = getMediaExtinction(MEDIA_TYPE_WATER).rgb * 0.03;
+        }
+
+        float integratedDensity = IntegrateHeightDensity(origin, dir, max(t0, 0.0f), t1);
+        return exp(-max(sigmaT3, 0.0f) * integratedDensity);
+    }
+    
 
     float3 ProceduralStars(float3 rayDir, float nightFactor, bool isPrimaryRay = true)
     {
@@ -423,6 +683,22 @@
     }
     
 
+    float4 GetSunDirectLightColor(float3 position, float3 lightDirection, inout PathRNG rng)
+    {
+        float4 color = inEnd ? float4(END_SUN_COLOR, END_SUN_INTENSITY) : NOON_SUN_COLOR;
+        float3 atmospherePos = float3(0.0, EARTH_RADIUS + 0.501, 0.0)
+        + (position - g_view.viewOriginSteveSpace) * 0.001;
+        color.rgb *= EvaluateSunDiscTransmittance(atmospherePos, lightDirection, NextFloat(rng));
+        return color;
+    }
+
+    float4 GetMainDirectLightColor(float3 position, float3 lightDirection, inout PathRNG rng)
+    {
+        if (inEnd || getTrueDirectionToSun().y > 0.0)
+            return GetSunDirectLightColor(position, lightDirection, rng);
+        return MOON_COLOR;
+    }
+    
 
     float3 RenderHillaireAnalytical(float3 cameraPosKm, float3 rayDir, float3 sunDir, float  sunIntensity,PathRNG rng, float skyDetail, bool drawSunDisc)
     {
@@ -464,23 +740,14 @@
         
         float pR = RayleighPhase(cosTheta);
         float pM = KleinNishinaPhase(cosTheta, 2000);
-        #if SKY_MULTISCATTER_MODE == 1
-            float3 moonDir = getTrueDirectionToMoon();
-            float moonFade = (inEnd || inNether) ? 0.0 : smoothstep(0.0, 0.06, moonDir.y);
-            float4 moonColor = MOON_COLOR;
-            float3 moonIntensity = moonColor.rgb * (0.00045 * exp2(moonColor.a * SUN_INTENSITY)) *
-            MOON_SKY_SCATTERING_BOOST * moonFade;
-            float moonCosTheta = dot(rayDir, moonDir);
-            float moonPhaseRayleigh = RayleighPhase(moonCosTheta);
-            float moonPhaseMie = KleinNishinaPhase(moonCosTheta, 2000);
-        #endif
+      
         float3 mieSunColor = inEnd
         ? END_SUN_COLOR
         : lerp(getSunColor().rgb, float3(1.0f, 0.78f, 0.52f), 0.25f);
 
 
         #if SKY_MULTISCATTER_MODE == 0
-            float3 multiscatterFactor = (rayleighColor * 0.4 * pR ) * 0.18f;
+            float3 multiscatterFactor = (rayleighColor * 0.4 ) * 0.18f;
         #endif
 
         
@@ -501,7 +768,7 @@
             float3 stepTransmittance = exp(-extinction * stepLen);
             
 
-            float3 sunTransmittance = EvaluateAnalyticTransmittance(samplePos, sunDir, dither);
+            float3 sunTransmittance = EvaluateSunDiscTransmittance(samplePos, sunDir, dither);
             
             // Lighting logic
             float3 mieScattering =
@@ -544,7 +811,7 @@
         float3 sun = getSun(rayDir, rayOrig, drawSunDisc, skyDetail);
         
         
-        return LinearSRGBToACES(totalLuminance + sun);
+        return LinearSRGBToACEScg(totalLuminance + sun);
     }
 
 

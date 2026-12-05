@@ -4,7 +4,19 @@
     #include "Material.hlsl"
     #include "Util.hlsl"
     #include "shadows.hlsl"
-    #include "fog.hlsl"
+    #include "sky.hlsl"
+    #include "RayReconstruction.hlsl"
+
+    bool PathTracedFogEnabled()
+    {
+        #if DISABLE_PATH_TRACED_FOG
+            return false;
+        #elif ENABLE_RAY_RECONSTRUCTION && RR_DISABLE_PATH_TRACED_FOG
+            return !g_rrActive;
+        #else
+            return true;
+        #endif
+    }
 
    struct DirectLight
     {
@@ -27,7 +39,7 @@
         }
     };
 
-    DirectLight sampleDirectLightData(in float3 direction, in float3 color, in float intensity, in float radius, in bool isActive, in SurfaceInfo surface, in float3 shadowPosition, float3 N, in float3 geoNormal, in float3 viewDirection, in float3 diffuseWeight, in PathRNG rng, in bool hitWater, in bool isTwinSun, in float2 sunXi)
+    DirectLight sampleDirectLightData(in float3 direction, in float3 color, in float intensity, in float radius, in bool isActive, in SurfaceInfo surface, in float3 shadowPosition, float3 N, in float3 geoNormal, in float3 viewDirection, in float3 diffuseWeight, in float rrSSSAmount, in float rrSSSNormalization, in PathRNG rng, in bool hitWater, in bool isTwinSun, in float2 sunXi)
     {
         DirectLight light;
         light.setUp(direction, color, intensity, radius, isActive);
@@ -101,10 +113,17 @@
 
         #endif
 
+        if (rrSSSAmount > 0.0)
+        {
+            float3 F = fresnelSchlick(VdotH, F0);
+            float3 sssBRDF = DisneySSSBRDF(NdotL, NdotV, VdotH, albedo, surface.roughness, F, rrSSSNormalization);
+            diffuseBRDF = lerp(diffuseBRDF, sssBRDF * diffuseWeight, rrSSSAmount);
+        }
+
         float D = D_GGX(NdotH, surface.roughness * surface.roughness);
         float G = G_Smith(NdotV, NdotL, surface.roughness); 
         float3 fogExtinction = 1.0;
-        if (!isTwinSun)  fogExtinction = GetAtmosphereSunTransmittance(surface.position, ray.Direction, hitWater);
+        if (!isTwinSun && PathTracedFogEnabled()) fogExtinction = GetAtmosphereSunTransmittance(surface.position, ray.Direction, hitWater);
         
 
         float3 specularBRDF = (fresnelSchlick(VdotH, F0) * D * G) / (4.0 * NdotV * NdotL);
@@ -113,13 +132,13 @@
 
         float pdfSun = max(PDF_SunCone(isTwinSun), 1e-4);
        
-        light.color = LinearSRGBToACES(light.color * fogExtinction * payload.glassTransmission) * light.intensity;
+        light.color = LinearSRGBToACEScg(light.color * fogExtinction * payload.glassTransmission) * light.intensity;
         
         light.radiance += light.color * BRDF * NdotL * light.shadowTransmittance / pdfSun;
         return light;
     }
 
-    DirectLight sampleVolumetricDirectLightData(in float3 direction, in float3 color, in float intensity, in float radius, in bool isActive, in float3 position, in float3 rayDir, in PathRNG rng, in bool hitWater, in bool isSSSMedium, in float3 sigmaT, bool isTwinSun)
+    DirectLight sampleVolumetricDirectLightData(in float3 direction, in float3 color, in float intensity, in float radius, in bool isActive, in float3 position, in float3 rayDir, in PathRNG rng, in bool hitWater, in bool isSSSMedium, in float3 sigmaT, bool isTwinSun, bool attenuateFog)
     {
         DirectLight light;
         light.setUp(direction, color, intensity, radius, isActive);
@@ -142,9 +161,10 @@
         light.shadowTransmittance = payload.transmission;
 
         float pdfSun = max(PDF_SunCone(isTwinSun), 1e-4);
-        float3 fogExtinction = GetAtmosphereSunTransmittance(position, ray.Direction, hitWater);
+        float3 fogExtinction = 1.0;
+        if (attenuateFog && PathTracedFogEnabled()) fogExtinction = GetAtmosphereSunTransmittance(position, ray.Direction, hitWater);
         light.direction = ray.Direction;
-        light.color = LinearSRGBToACES(light.color * fogExtinction * payload.glassTransmission) * light.intensity;
+        light.color = LinearSRGBToACEScg(light.color * fogExtinction * payload.glassTransmission) * light.intensity;
         light.radiance = light.color * light.shadowTransmittance / pdfSun;
         return light;
     }
