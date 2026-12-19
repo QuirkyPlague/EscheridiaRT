@@ -49,7 +49,7 @@
 //     pack's raw radiance is up to 64x darker (the exposure is applied in the tonemapper).
 //   * Depth and motion can describe the surface behind a primary fog scatter without
 //     replacing the fog pixel's color guide with the surface material.
-//   * Mirror-like pixels (polished metal, still water, glass at grazing angles) can hand RR the
+//   * Mirror-like pixels (polished metal, water, glass at grazing angles) can hand RR the
 //     guides, depth and motion of the surface seen in the mirror instead (primary surface
 //     replacement, RR_PSR).
 
@@ -340,8 +340,11 @@ static float3 g_rrSpecularAlbedo = 0.0f;
 static float g_rrHitDistance = kRRFar;
 static uint g_rrHitBounce = 1u;           // path segment whose length starts the specular hit distance
 static bool g_rrHitChainOpen = false;     // the hit distance still follows mirror-like bounces
+static bool g_rrHitEligible = true;       // the sampled path reached the surface described by PSR
+static bool g_rrWaterReflectionGuide = false;
+static float2 g_rrWaterSpecularMotion = 0.0f;
 static bool g_rrReplaced = false;         // the guides describe a surface seen in a mirror (RR_PSR)
-static float g_rrReplacedDistance = 0.0f; // mirror to that surface, as seen along the primary ray
+static float g_rrReplacedDistance = 0.0f; // apparent length after the mirror, adjusted for primary parallax
 static float3 g_rrReplacedMotion = 0.0f;  // that surface's motion (position - previous position)
 // RR_DIFFUSE_HITDIST: the surface whose diffuse albedo the guides carry (the primary surface, the
 // surface seen in a mirror, or the solid surface behind water and glass) and its diffuse bounce.
@@ -377,6 +380,9 @@ void rrBeginPixel(uint2 pixel)
     g_rrHitDistance = kRRFar;
     g_rrHitBounce = 1u;
     g_rrHitChainOpen = false;
+    g_rrHitEligible = true;
+    g_rrWaterReflectionGuide = false;
+    g_rrWaterSpecularMotion = 0.0f;
     g_rrReplaced = false;
     g_rrReplacedDistance = 0.0f;
     g_rrReplacedMotion = 0.0f;
@@ -414,6 +420,7 @@ void rrNoteBounceDistance(int bounce, bool hitSurface, float distance)
         g_rrDiffuseNext = false;
     }
 #endif
+    if (!g_rrHitEligible || g_rrWaterReflectionGuide) return;
     uint segment = uint(bounce);
     bool first = segment == g_rrHitBounce;
     if (!first && !(g_rrHitChainOpen && segment > g_rrHitBounce)) return;
@@ -436,14 +443,16 @@ static const float kRRSameSurfaceDistance = 0.25f;
 // the specular hit distance chain there. With RR_DIFFUSE_HITDIST, a diffuse bounce off the surface
 // whose diffuse albedo the guides carry makes the next segment's length the diffuse hit distance. The
 // renderer picks one lobe per path, so pixels whose path went another way this frame get a probe ray
-// instead (rrFinishDiffuseHitDistance). Lobe roughness 1 outside a medium is the diffuse lobe (and GGX
-// at roughness 1, which spreads about as wide); subsurface scattering stays inside the block.
-void rrNoteBounceLobe(int bounce, float lobeRoughness, float3 origin, bool inMedium)
+// instead (rrFinishDiffuseHitDistance).
+void rrNoteBounceLobe(int bounce, float lobeRoughness, bool lobeIsDiffuse, float3 origin, bool inMedium)
 {
 #if ENABLE_RAY_RECONSTRUCTION
+    if (g_rrReplaced && uint(bounce) == g_rrHitBounce - 1u &&
+        distance(origin, g_rrDiffusePoint) >= kRRSameSurfaceDistance)
+        g_rrHitEligible = false;
     if (uint(bounce) >= g_rrHitBounce && lobeRoughness >= kRRMirrorRoughness) g_rrHitChainOpen = false;
 #if RR_DIFFUSE_HITDIST
-    g_rrDiffuseNext = g_rrActive && g_rrSurface && g_rrDiffuseHitDistance < 0.0f && lobeRoughness >= 1.0f &&
+    g_rrDiffuseNext = g_rrActive && g_rrSurface && g_rrDiffuseHitDistance < 0.0f && lobeIsDiffuse &&
         !inMedium && distance(origin, g_rrDiffusePoint) < kRRSameSurfaceDistance;
 #endif
 #endif
@@ -452,15 +461,15 @@ void rrNoteBounceLobe(int bounce, float lobeRoughness, float3 origin, bool inMed
 // Ray generation, after RenderRay: distance along the primary ray and motion of the point whose depth
 // and motion vector DLSS gets. On a replaced mirror pixel (RR_PSR) that is the mirror image of the
 // surface the guides describe: camera + primary direction * (distance to the mirror + path length
-// behind it). That is exact for flat mirrors and close for still water (rrMirrorLobe scales the
-// length behind a refraction), and it keeps depth, motion vectors and guides on one surface, so RR
+// behind it). Water uses the flat geometry distance in place of its parallax-shifted primary depth.
+// That is exact for flat mirrors, and keeps depth, motion vectors and guides on one surface, so RR
 // moves the reflection with the reflected scene rather than with the mirror. The exposure meter keeps
 // reading the real distance (outputBufferReprojectedPathLength) to tell sky from terrain.
 void rrGuidePoint(inout float distance, inout float3 motion)
 {
 #if ENABLE_RAY_RECONSTRUCTION
     if (!g_rrActive || !g_rrReplaced) return;
-    distance = min(distance + g_rrReplacedDistance, kRRFar);
+    distance = clamp(distance + g_rrReplacedDistance, 0.0f, kRRFar);
     motion = g_rrReplacedMotion;
 #endif
 }
@@ -510,7 +519,8 @@ void rrEndPixel(float3 rayOrigin, float3 rayDirection, float primaryDistance)
         // Only used with RTXBoost's rr_spec 2: the reflected point as seen through a flat mirror.
         if (hitDistance < kRRFar)
         {
-            float2 motion = computeMotionVector(rayOrigin + rayDirection * (primaryDistance + hitDistance), 0.0f);
+            float2 motion = g_rrWaterReflectionGuide ? g_rrWaterSpecularMotion :
+                computeMotionVector(rayOrigin + rayDirection * (primaryDistance + hitDistance), 0.0f);
             if (all(isfinite(motion)) && all(abs(motion) < 2.0f)) specularMotion = motion;
         }
     }
@@ -564,11 +574,47 @@ void rrWritePrimarySurfaceGuide(float3 position, float3 ng, float3 N, float3 V, 
 #endif
 }
 
+// Water keeps its own surface guides; this ray describes the reflection independently of the sampled lobe.
+void rrWriteWaterReflectionGuide(float3 position, float3 previousPosition, float3 ng, float3 N, float3 direction)
+{
+#if ENABLE_RAY_RECONSTRUCTION && RR_WATER_REFLECTION_GUIDE && !RR_PSR
+    [branch] if (!g_rrActive || g_rrMode != 3u) return;
+    g_rrWaterReflectionGuide = true;
+    g_rrHitDistance = kRRFar;
+
+    RayDesc ray;
+    ray.Direction = reflect(direction, N);
+    if (dot(ray.Direction, N) <= 0.0f || dot(ray.Direction, ng) <= 0.0f) return;
+    ray.Origin = offset_ray(position, ng);
+    ray.TMin = 0.0f;
+    ray.TMax = 1000.0f;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(SceneBVH, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xff & ~INSTANCE_MASK_SUN_OR_MOON, ray);
+    while (q.Proceed())
+    {
+        if (AlphaTestHitLogic(GetCandidateHitInfo(q)))
+            q.CommitNonOpaqueTriangleHit();
+    }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return;
+
+    HitInfo hit = GetCommittedHitInfo(q);
+    g_rrHitDistance = clamp(hit.rayT, 0.0f, kRRFar);
+    ObjectInstance object = objectInstances[hit.objectInstanceIndex];
+    GeometryInfo geometry = GetGeometryInfo(hit, object);
+    float3 hitPosition = mul(float4(geometry.modelSpacePosition, 1.0f), object.modelToWorld);
+    float3 previousHitPosition = mul(float4((object.flags & kObjectInstanceFlagHasMotionVectors)
+        ? geometry.modelSpacePreviousPosition : geometry.modelSpacePosition, 1.0f), object.prevModelToWorld);
+    float3 virtualPosition = position + reflect(hitPosition - position, N);
+    float3 previousVirtualPosition = previousPosition + reflect(previousHitPosition - previousPosition, N);
+    g_rrWaterSpecularMotion = computeMotionVector(virtualPosition, virtualPosition - previousVirtualPosition);
+#endif
+}
+
 // ---- primary surface replacement (RR_PSR) ----
 // A mirror pixel shows another surface, scaled by the mirror's colour. With the mirror's own guides
 // (flat normal, plain albedo) RR cannot tell the texture and edges of the reflected scene from noise
 // and smears them. So the pixel gets the guides of the first rough surface along the mirror's
-// dominant lobe, with the mirror's colour folded into the albedos and the mirror's other lobes added
+// reflection, with the mirror's colour folded into the albedos and the mirror's other lobes added
 // (RR's demodulation then still matches the pixel's energy), and depth and motion of its mirror image
 // (rrGuidePoint).
 
@@ -576,14 +622,10 @@ struct RRMirrorLobe
 {
     float3 direction;  // mean direction of the lobe
     float3 weight;     // share of the light the lobe carries
-    float lengthScale; // path length behind the vertex -> apparent distance along the incoming ray
-    bool reflected;
-    bool crossesWater;
     // What the vertex's other lobes reflect, as albedo: the path still samples them (a water pixel
     // shows the reflection in a fraction F of the frames), and guides that leave them out make RR take
     // that light for noise.
     float3 otherDiffuse;
-    float3 otherSpecular;
 };
 
 // Relative index of refraction across water or glass, as RenderVanilla uses it.
@@ -592,18 +634,143 @@ float rrInterfaceEta(bool isWater, bool frontFacing, bool inWater, float waterIO
     return isWater ? (inWater ? waterIOR : 1.0f / waterIOR) : GlassInterfaceEta(frontFacing, inWater, waterIOR);
 }
 
-// The dominant lobe of a surface, if it is a mirror-like one: a reflection, or the refraction into
-// still water. False for rough surfaces and where the surface's diffuse colour outweighs the mirror
-// lobe. Mean directions only, so guides built from it do not flicker.
+// A surface hit by the guide chain, with its normals facing the incoming ray as in RenderVanilla.
+struct RRChainHit
+{
+    uint materialType;
+    SurfaceInfo surface;
+    float3 ng;
+    float3 N;
+    float eta;
+};
+
+RRChainHit rrPrepareChainHit(HitInfo hit, ObjectInstance object, GeometryInfo geometry, SurfaceInfo surface, float3 direction, bool inWater)
+{
+    RRChainHit h;
+    h.surface = surface;
+    float waterIOR = 1.333f;
+    if (hit.materialType == MATERIAL_TYPE_WATER)
+    {
+        WaterMaterial water;
+        float parallaxHeight;
+        float3 geometryPosition = h.surface.position;
+        water.SetUp(h.surface, geometry, object, direction, 1, parallaxHeight);
+        h.surface.position = geometryPosition;
+        waterIOR = water.IOR.x;
+    }
+    if (hit.materialType == MATERIAL_TYPE_OPAQUE || hit.materialType == MATERIAL_TYPE_ALPHA_TEST) h.surface.alpha = 1.0f;
+    h.materialType = hit.materialType;
+    float3 V = -direction;
+    float3 geometryNormal = normalize(mul(geometry.modelSpaceGeometryNormal, (float3x3)object.modelToWorld));
+    h.ng = dot(geometryNormal, V) < 0.0f ? -geometryNormal : geometryNormal;
+    bool transparent = hit.materialType == MATERIAL_TYPE_WATER ||
+        (hit.materialType == MATERIAL_TYPE_ALPHA_BLEND && h.surface.alpha < 0.9999f);
+    float3 shadingNormal = transparent ? h.surface.normal : h.ng;
+    h.N = FixShadingNormal(h.ng, dot(shadingNormal, V) < 0.0f ? -shadingNormal : shadingNormal);
+    h.N = getBentNormal(h.ng, h.N, direction);
+    h.eta = rrInterfaceEta(hit.materialType == MATERIAL_TYPE_WATER, hit.frontFacing, inWater, waterIOR);
+    return h;
+}
+
+RRChainHit rrLoadChainHit(HitInfo hit, float3 direction, bool inWater)
+{
+    ObjectInstance object = objectInstances[hit.objectInstanceIndex];
+    GeometryInfo geometry = GetGeometryInfo(hit, object);
+    return rrPrepareChainHit(hit, object, geometry, MaterialVanilla(hit, geometry, object), direction, inWater);
+}
+
+#if RR_PSR || RR_TRANSPARENT_GUIDES
+struct RRTransparentBackground
+{
+    float3 albedo;
+    float3 tint;
+    float transmissionWeight;
+    bool found;
+    float3 position;
+    float3 N;
+    float3 ng;
+};
+
+RRTransparentBackground rrTraceTransparentBackground(float3 position, float3 ng, float3 direction, float3 tint, bool inWater)
+{
+    RRTransparentBackground background;
+    background.albedo = 0.5f;
+    background.tint = tint;
+    background.transmissionWeight = 1.0f;
+    background.found = false;
+    background.position = 0.0f;
+    background.N = 0.0f;
+    background.ng = 0.0f;
+    float3 waterTransmission = 1.0f;
+
+    RayDesc ray;
+    ray.Direction = normalize(direction);
+    ray.Origin = offset_ray(position, -ng);
+    ray.TMin = 0.0f;
+    ray.TMax = 1000.0f;
+    [unroll(4)]
+    for (int layer = 0; layer < 4; ++layer)
+    {
+        RayQuery<RAY_FLAG_NONE> q;
+        q.TraceRayInline(SceneBVH, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xff & ~INSTANCE_MASK_SUN_OR_MOON, ray);
+        while (q.Proceed())
+        {
+            if (AlphaTestHitLogic(GetCandidateHitInfo(q)))
+                q.CommitNonOpaqueTriangleHit();
+        }
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        {
+            if (inWater) waterTransmission *= calcTransmittance(ray.TMax, getMediaExtinction(MEDIA_TYPE_WATER).rgb);
+            break;
+        }
+        HitInfo hit = GetCommittedHitInfo(q);
+        if (inWater) waterTransmission *= calcTransmittance(hit.rayT, getMediaExtinction(MEDIA_TYPE_WATER).rgb);
+        ObjectInstance hitObject = objectInstances[hit.objectInstanceIndex];
+        GeometryInfo hitGeometry = GetGeometryInfo(hit, hitObject);
+        SurfaceInfo hitSurface = MaterialVanilla(hit, hitGeometry, hitObject);
+        bool clearLayer = hit.materialType == MATERIAL_TYPE_WATER ||
+            (hit.materialType == MATERIAL_TYPE_ALPHA_BLEND && hitSurface.alpha < 0.9999f);
+        if (!clearLayer)
+        {
+            background.albedo = hitSurface.color;
+            background.found = true;
+            background.position = hitSurface.position;
+            float3 geometryNormal = normalize(mul(hitGeometry.modelSpaceGeometryNormal, (float3x3)hitObject.modelToWorld));
+            background.ng = dot(geometryNormal, ray.Direction) > 0.0f ? -geometryNormal : geometryNormal;
+            background.N = FixShadingNormal(background.ng, dot(hitSurface.normal, ray.Direction) > 0.0f ? -hitSurface.normal : hitSurface.normal);
+            background.N = getBentNormal(background.ng, background.N, ray.Direction);
+            break;
+        }
+        RRChainHit interfaceHit = rrPrepareChainHit(hit, hitObject, hitGeometry, hitSurface, ray.Direction, inWater);
+        float cosThetaT;
+        float F = DielectricFresnel(saturate(dot(interfaceHit.N, -ray.Direction)), interfaceHit.eta, cosThetaT);
+        float3 transmittedDirection = refract(ray.Direction, interfaceHit.N, interfaceHit.eta);
+        if (F >= 1.0f || dot(transmittedDirection, transmittedDirection) < 1e-6f ||
+            dot(transmittedDirection, interfaceHit.ng) >= 0.0f)
+        {
+            background.albedo = 0.0f;
+            background.transmissionWeight = 0.0f;
+            break;
+        }
+        background.transmissionWeight *= (1.0f - F) * (1.0f - saturate(interfaceHit.surface.alpha)) *
+            interfaceHit.eta * interfaceHit.eta;
+        if (hit.materialType == MATERIAL_TYPE_WATER) inWater = !inWater;
+        else background.tint *= GetAlphaBlendTransmissionTint(hitSurface.color);
+        ray.Direction = normalize(transmittedDirection);
+        ray.Origin = offset_ray(interfaceHit.surface.position, -interfaceHit.ng);
+    }
+    background.albedo *= waterTransmission;
+    return background;
+}
+#endif
+
+// The dominant lobe of a mirror-like surface. Water prioritizes reflection even when transmission
+// is stronger. Mean directions only, so guides do not depend on the sampled path.
 bool rrMirrorLobe(uint materialType, SurfaceInfo surface, float3 N, float3 V, float eta, out RRMirrorLobe lobe)
 {
     lobe.direction = reflect(-V, N);
     lobe.weight = 0.0f;
-    lobe.lengthScale = 1.0f;
-    lobe.reflected = true;
-    lobe.crossesWater = false;
     lobe.otherDiffuse = 0.0f;
-    lobe.otherSpecular = 0.0f;
     if (surface.roughness >= kRRMirrorRoughness) return false;
 
     float NdotV = saturate(dot(N, V));
@@ -619,68 +786,20 @@ bool rrMirrorLobe(uint materialType, SurfaceInfo surface, float3 N, float3 V, fl
     }
 
     // Water and glass split the light three ways, as RenderVanilla does: reflection F, transmission
-    // (1 - F)(1 - opacity) and the surface's own diffuse colour (1 - F) opacity. The largest share wins.
+    // (1 - F)(1 - opacity) and the surface's own diffuse colour (1 - F) opacity.
     float cosThetaT;
     float F = DielectricFresnel(NdotV, eta, cosThetaT);
     float opacity = saturate(surface.alpha);
     float transmitted = (1.0f - F) * (1.0f - opacity);
     float diffuse = (1.0f - F) * opacity;
-    if (F >= transmitted && F >= diffuse)
+    if (isWater || (F >= transmitted && F >= diffuse))
     {
         lobe.weight = F;
-        // The transmitted share is left out: what lies behind is not traced here, and a guessed albedo
-        // for it did not help glass in the tests.
         lobe.otherDiffuse = diffuse * surface.color;
         return true;
     }
-    // Looking through glass stays with RR_TRANSPARENT_GUIDES: a pane's own reflection moves with the
-    // pane, and with depth and motion of the scene behind it RR would drag that reflection along with
-    // the scene and smear the glass whenever the camera moves.
-    if (diffuse >= transmitted || !isWater) return false;
-    // Water is one interface: the ray bends and the radiance scales by eta^2, as in the renderer. Seen
-    // through a flat surface, a point at path length s behind it lies on the incoming ray at s * eta.
-    lobe.reflected = false;
-    lobe.direction = refract(-V, N, eta);
-    lobe.weight = transmitted * eta * eta;
-    lobe.otherDiffuse = diffuse * surface.color;
-    lobe.otherSpecular = F;
-    lobe.lengthScale = eta;
-    lobe.crossesWater = true;
-    return dot(lobe.direction, lobe.direction) > 1e-6f;
-}
-
-// A surface hit by the guide chain, with its normals facing the incoming ray as in RenderVanilla.
-struct RRChainHit
-{
-    uint materialType;
-    SurfaceInfo surface;
-    float3 ng;
-    float3 N;
-    float eta;
-};
-
-RRChainHit rrLoadChainHit(HitInfo hit, float3 direction, bool inWater)
-{
-    RRChainHit h;
-    ObjectInstance object = objectInstances[hit.objectInstanceIndex];
-    GeometryInfo geometry = GetGeometryInfo(hit, object);
-    h.surface = MaterialVanilla(hit, geometry, object);
-    float waterIOR = 1.333f;
-    if (hit.materialType == MATERIAL_TYPE_WATER)
-    {
-        WaterMaterial water;
-        float parallaxHeight;
-        water.SetUp(h.surface, geometry, direction, 1, parallaxHeight);
-        waterIOR = water.IOR.x;
-    }
-    if (hit.materialType == MATERIAL_TYPE_OPAQUE || hit.materialType == MATERIAL_TYPE_ALPHA_TEST) h.surface.alpha = 1.0f;
-    h.materialType = hit.materialType;
-    float3 V = -direction;
-    h.ng = dot(geometry.geometryNormal, V) < 0.0f ? -geometry.geometryNormal : geometry.geometryNormal;
-    h.N = FixShadingNormal(h.ng, dot(h.surface.normal, V) < 0.0f ? -h.surface.normal : h.surface.normal);
-    h.N = getBentNormal(h.ng, h.N, direction);
-    h.eta = rrInterfaceEta(hit.materialType == MATERIAL_TYPE_WATER, hit.frontFacing, inWater, waterIOR);
-    return h;
+    // Looking through glass stays with RR_TRANSPARENT_GUIDES.
+    return false;
 }
 
 // Reflection about the plane with normal n: maps directions behind a mirror into the mirror image.
@@ -689,11 +808,11 @@ float3x3 rrMirrorMatrix(float3 n)
     return float3x3(1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f) - 2.0f * float3x3(n.x * n, n.y * n, n.z * n);
 }
 
-// RenderVanilla, primary hit: if the surface is mirror-like, follows its dominant lobe up to the
+// RenderVanilla, primary hit: if the surface is mirror-like, follows its reflection up to the
 // first rough surface and gives the pixel that surface's guides. Normals are mirrored back through
 // every reflection so they belong to the mirror image that depth and motion describe. A chain that
-// ends in the sky gets RR's sky convention.
-void rrReplacePrimarySurface(uint materialType, SurfaceInfo surface, float3 ng, float3 N, float3 V, float eta, bool inWater)
+// ends in the sky gets RR's sky convention, except water retains its surface guides for transmission.
+void rrReplacePrimarySurface(uint materialType, SurfaceInfo surface, float3 ng, float3 N, float3 V, float eta, bool inWater, float primaryParallaxOffset)
 {
 #if ENABLE_RAY_RECONSTRUCTION && RR_PSR
     [branch] if (!g_rrActive) return;
@@ -701,25 +820,38 @@ void rrReplacePrimarySurface(uint materialType, SurfaceInfo surface, float3 ng, 
     if (!rrMirrorLobe(materialType, surface, N, V, eta, lobe)) return;
 
     float3 throughput = 1.0f;
-    float3 otherDiffuse = 0.0f, otherSpecular = 0.0f; // the mirrors' other lobes, weighted like their vertex
+    float3 otherDiffuse = 0.0f; // the mirrors' other lobes, weighted like their vertex
     float3x3 mirror = float3x3(1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f);
     float apparentLength = 0.0f;
-    float lengthScale = 1.0f;
     float3 position = surface.position;
+    bool primaryWater = materialType == MATERIAL_TYPE_WATER;
+    float3 primaryNormal = N;
+    float primaryRoughness = surface.roughness;
+    float3 incoming = -V;
     for (uint vertex = 1u; vertex <= kRRMaxMirrorVertices; ++vertex)
     {
+        if (materialType == MATERIAL_TYPE_WATER)
+        {
+            float cosThetaT;
+            float F = DielectricFresnel(saturate(dot(N, -incoming)), eta, cosThetaT);
+            float transmitted = (1.0f - F) * (1.0f - saturate(surface.alpha));
+            float3 transmittedDirection = refract(incoming, N, eta);
+            if (transmitted > 0.0f && dot(transmittedDirection, ng) < 0.0f)
+            {
+                RRTransparentBackground background = rrTraceTransparentBackground(position, ng, transmittedDirection, 1.0f, !inWater);
+                lobe.otherDiffuse += transmitted * eta * eta * background.transmissionWeight *
+                    ApplyGlassTransmission(background.albedo, background.tint);
+            }
+        }
         otherDiffuse += throughput * lobe.otherDiffuse;
-        otherSpecular += throughput * lobe.otherSpecular;
         throughput *= lobe.weight;
-        if (lobe.reflected) mirror = mul(mirror, rrMirrorMatrix(N));
-        if (lobe.crossesWater) inWater = !inWater;
-        lengthScale *= lobe.lengthScale;
+        mirror = mul(mirror, rrMirrorMatrix(N));
 
         RayDesc ray;
         ray.Direction = normalize(lobe.direction);
-        ray.Origin = offset_ray(position, lobe.reflected ? ng : -ng);
+        ray.Origin = offset_ray(position, ng);
         ray.TMin = 0.0f;
-        ray.TMax = 10000.0f;
+        ray.TMax = 1000.0f;
         RayQuery<RAY_FLAG_NONE> q;
         q.TraceRayInline(SceneBVH, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xff & ~INSTANCE_MASK_SUN_OR_MOON, ray);
         while (q.Proceed())
@@ -731,16 +863,32 @@ void rrReplacePrimarySurface(uint materialType, SurfaceInfo surface, float3 ng, 
         g_rrHitBounce = 1u + vertex;
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
+            if (primaryWater)
+            {
+                // Sky has no reflected surface to replace; retain water depth and motion for transmission.
+                g_rrReplaced = false;
+                g_rrHitBounce = 1u;
+                g_rrSurface = true;
+                g_rrNormal = primaryNormal;
+                g_rrRoughness = saturate(primaryRoughness);
+                g_rrDiffuseAlbedo = saturate(otherDiffuse);
+                g_rrSpecularAlbedo = saturate(throughput);
+                return;
+            }
             g_rrSurface = false;
             g_rrReplacedDistance = kRRFar;
             g_rrReplacedMotion = 0.0f;
             return;
         }
         HitInfo hit = GetCommittedHitInfo(q);
-        apparentLength += hit.rayT * lengthScale;
+        apparentLength += hit.rayT;
         RRChainHit h = rrLoadChainHit(hit, ray.Direction, inWater);
         if (vertex < kRRMaxMirrorVertices && rrMirrorLobe(h.materialType, h.surface, h.N, -ray.Direction, h.eta, lobe))
         {
+            materialType = h.materialType;
+            surface = h.surface;
+            eta = h.eta;
+            incoming = ray.Direction;
             position = h.surface.position;
             ng = h.ng;
             N = h.N;
@@ -752,8 +900,9 @@ void rrReplacePrimarySurface(uint materialType, SurfaceInfo surface, float3 ng, 
         g_rrNormal = mul(mirror, h.N);
         g_rrRoughness = saturate(h.surface.roughness);
         g_rrDiffuseAlbedo = saturate(throughput * h.surface.color * (1.0f - h.surface.metalness) + otherDiffuse);
-        g_rrSpecularAlbedo = saturate(throughput * rrSpecularAlbedoGuide(h.surface.F0, h.surface.roughness, NdotV) + otherSpecular);
-        g_rrReplacedDistance = apparentLength;
+        g_rrSpecularAlbedo = saturate(throughput * rrSpecularAlbedoGuide(h.surface.F0, h.surface.roughness, NdotV));
+        // Water continuation rays start at the flat geometry, while primary depth includes parallax.
+        g_rrReplacedDistance = apparentLength - primaryParallaxOffset;
         rrSetDiffuseSurface(h.surface.position, h.N, h.ng);
         // The mirror image moves like the surface, mirrored through every reflection on the way.
         g_rrReplacedMotion = mul(mirror, h.surface.position - h.surface.prevPosition);
@@ -784,7 +933,7 @@ void rrFinishDiffuseHitDistance(uint2 pixel)
     if (dot(ray.Direction, g_rrDiffuseGeomNormal) <= 0.0f) ray.Direction = reflect(ray.Direction, g_rrDiffuseGeomNormal);
     ray.Origin = offset_ray(g_rrDiffusePoint, g_rrDiffuseGeomNormal);
     ray.TMin = 0.0f;
-    ray.TMax = 10000.0f;
+    ray.TMax = 1000.0f;
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(SceneBVH, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xff & ~INSTANCE_MASK_SUN_OR_MOON, ray);
     while (q.Proceed())
@@ -807,7 +956,7 @@ void rrDescribeFoggedPrimarySurface(HitInfo hitInfo, float3 rayDirection, inout 
     if (hitInfo.materialType == MATERIAL_TYPE_WATER)
     {
         WaterMaterial waterMat;
-        waterMat.SetUp(surfaceInfo, geometryInfo, normalize(rayDirection), 0, parallaxHeight);
+        waterMat.SetUp(surfaceInfo, geometryInfo, objectInstance, normalize(rayDirection), 0, parallaxHeight);
     }
     primaryDistance = clamp(hitInfo.rayT + parallaxHeight, 0.0f, kRRFar);
     primaryMotion = surfaceInfo.position - surfaceInfo.prevPosition;
@@ -817,8 +966,8 @@ void rrDescribeFoggedPrimarySurface(HitInfo hitInfo, float3 rayDirection, inout 
 // RenderVanilla, primary hit on water or glass. The pixel shows the reflection (the share F)
 // and whatever lies behind the surface (the rest). RR splits the colour by the albedo guides, so
 // the diffuse guide gets the albedo of what is seen through the surface: one ray along the mean
-// refracted direction finds the first solid surface behind it (other panes and water surfaces
-// only tint it). Without it RR takes the scene behind for light on a flat surface and smears it.
+// refracted direction finds the first solid surface behind it, refracting through other interfaces.
+// Without it RR takes the scene behind for light on a flat surface and smears it.
 // Deterministic (no random numbers), so the guides do not flicker from frame to frame.
 void rrWriteTransparentPrimaryGuide(float3 position, float3 ng, float3 N, float3 V, float roughness,
     float3 surfaceColor, float opacity, float eta, bool isWater)
@@ -829,51 +978,24 @@ void rrWriteTransparentPrimaryGuide(float3 position, float3 ng, float3 N, float3
     float F = DielectricFresnel(saturate(dot(V, N)), eta, cosThetaT);
     float3 tint = isWater ? 1.0f : GetAlphaBlendTransmissionTint(surfaceColor);
     float3 behindAlbedo = 0.0f;
+    float backgroundWeight = 1.0f;
     bool behindFound = false;
     float3 behindPosition = 0.0f, behindN = 0.0f, behindNg = 0.0f;
     float3 direction = refract(-V, N, eta);
-    if (F < 1.0f && dot(direction, direction) > 1e-6f)
+    if (F < 1.0f && dot(direction, direction) > 1e-6f && dot(direction, ng) < 0.0f)
     {
-        RayDesc ray;
-        ray.Direction = normalize(direction);
-        ray.Origin = offset_ray(position, -ng);
-        ray.TMin = 0.0f;
-        ray.TMax = 10000.0f;
-        behindAlbedo = 0.5f; // nothing behind (sky): RR's sky convention
-        for (int layer = 0; layer < 4; ++layer)
-        {
-            RayQuery<RAY_FLAG_NONE> q;
-            q.TraceRayInline(SceneBVH, RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xff & ~INSTANCE_MASK_SUN_OR_MOON, ray);
-            while (q.Proceed())
-            {
-                if (AlphaTestHitLogic(GetCandidateHitInfo(q)))
-                    q.CommitNonOpaqueTriangleHit();
-            }
-            if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) break;
-            HitInfo hit = GetCommittedHitInfo(q);
-            ObjectInstance hitObject = objectInstances[hit.objectInstanceIndex];
-            GeometryInfo hitGeometry = GetGeometryInfo(hit, hitObject);
-            SurfaceInfo hitSurface = MaterialVanilla(hit, hitGeometry, hitObject);
-            bool clearLayer = hit.materialType == MATERIAL_TYPE_WATER ||
-                (hit.materialType == MATERIAL_TYPE_ALPHA_BLEND && hitSurface.alpha < 0.9999f);
-            if (!clearLayer)
-            {
-                behindAlbedo = hitSurface.color;
-                behindFound = true;
-                behindPosition = hitSurface.position;
-                behindNg = dot(hitGeometry.geometryNormal, ray.Direction) > 0.0f ? -hitGeometry.geometryNormal : hitGeometry.geometryNormal;
-                behindN = FixShadingNormal(behindNg, dot(hitSurface.normal, ray.Direction) > 0.0f ? -hitSurface.normal : hitSurface.normal);
-                behindN = getBentNormal(behindNg, behindN, ray.Direction);
-                break;
-            }
-            if (hit.materialType != MATERIAL_TYPE_WATER) tint *= GetAlphaBlendTransmissionTint(hitSurface.color);
-            ray.Origin = offset_ray(hitSurface.position, dot(hitGeometry.geometryNormal, ray.Direction) > 0.0f
-                ? hitGeometry.geometryNormal : -hitGeometry.geometryNormal);
-        }
+        bool transmittedInWater = isWater ? !g_view.cameraIsUnderWater : g_view.cameraIsUnderWater;
+        RRTransparentBackground background = rrTraceTransparentBackground(position, ng, direction, tint, transmittedInWater);
+        behindAlbedo = background.albedo;
+        backgroundWeight = background.transmissionWeight;
+        tint = background.tint;
+        behindFound = background.found;
+        behindPosition = background.position;
+        behindN = background.N;
+        behindNg = background.ng;
     }
-    // A single water surface scales the radiance by eta^2 (the renderer does the same); a pane's
-    // two faces cancel.
-    float radianceScale = isWater ? eta * eta : 1.0f;
+    // The following interfaces carry their own eta^2 factors; paired faces cancel.
+    float radianceScale = eta * eta * backgroundWeight;
     opacity = saturate(opacity);
     g_rrSurface = true;
     g_rrNormal = N;

@@ -263,7 +263,7 @@
             float finalHeight = wave.height * waveFade;
             float finalParallaxHeight = clamp(finalHeight / safeDy, -maxT, maxT);
             displacedHitPos = hitPos + finalParallaxHeight * rayDir;
-            return finalParallaxHeight;
+            return max(finalParallaxHeight,0.001);
         #endif
     }
 

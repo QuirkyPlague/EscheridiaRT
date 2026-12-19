@@ -214,6 +214,7 @@
         float3 sssSigmaT;
         bool scattered;
         float lobeRoughness; // roughness of the lobe that picked the current direction (0 = camera ray or mirror)
+        bool lobeIsDiffuse;
 
         void Init()
         {
@@ -237,6 +238,7 @@
             sssSigmaT = 0;
             scattered = false;
             lobeRoughness = 0;
+            lobeIsDiffuse = false;
         }
 
         float3 ApplyThroughput(float3 radiance)
@@ -247,7 +249,7 @@
 
         float MaxThroughput()
         {
-            float3 bound = hasGlassTransfer ? mul(abs(colorTransfer), abs(throughput)) : throughput;
+            float3 bound = throughput;
             return max(bound.x, max(bound.y, bound.z));
         }
 
@@ -299,14 +301,16 @@
         
         float sunEv = inEnd ? 1.0 * exp2( 0.03 * sunColor.a) : 1.0 * exp2(sunColor.a * SUN_INTENSITY);
         float skyLuminanceMult = inEnd ? END_RAYLEIGH_MULT : RAYLEIGH_MULT;
-        float3 sunLuminance = inEnd ? 0.00000045 * exp2( sunColor.a * SUN_INTENSITY) : 0.00035 * exp2( sunColor.a * SUN_INTENSITY);
+        float3 sunLuminance = inEnd ? 0.00000085 * exp2( sunColor.a * SUN_INTENSITY) : 0.00045 * exp2( sunColor.a * SUN_INTENSITY);
         float sunStrength = luminance( sunColor.rgb * sunLuminance);
+        #if SKY_MULTISCATTER_MODE == 0
         if (!inEnd)
         {
             float4 moonColor = MOON_COLOR;
             float moonStrength = luminance(moonColor.rgb * (0.0035 * exp2(moonColor.a * SUN_INTENSITY)));
             sunStrength = lerp(moonStrength, sunStrength, SunBlendWeight(sunDir));
         }
+        #endif
         mainLightDir =  sunDir;
         // The atmosphere function adds the planet radius internally; pass the
         // existing 1000-meter offset converted to kilometers.
@@ -351,7 +355,8 @@
         GeometryInfo geometryInfo = GetGeometryInfo(hitInfo, objectInstance);
         SurfaceInfo surfaceInfo = MaterialVanilla(hitInfo, geometryInfo, objectInstance);
         const bool isBlockBreakingOverlay = objectInstance.flags == (kObjectInstanceFlagAlphaTestThresholdHalf | kObjectInstanceFlagTextureAlphaControlsVertexColor);
-
+        
+        /*
         if (isBlockBreakingOverlay) {
             // Game does some fuckery and doesnt exactly provide the correct vertex positions. Why? I have no idea
             // Constructs motion vectors off the hit positions and previous frame transforms
@@ -359,12 +364,12 @@
             surfaceInfo.position = rayState.rayDesc.Origin + rayState.rayDesc.Direction * hitInfo.rayT;
             surfaceInfo.prevPosition = surfaceInfo.position + g_view.previousToCurrentCameraPosWorldSpace + g_view.previousViewOriginSteveSpace - g_view.viewOriginSteveSpace;
         }
-        
+        */
         #if WHITE_FURNACE == 1
             float3 direction = normalize(rayState.rayDesc.Direction);
             float3 V = -direction;
             float3 N =  surfaceInfo.normal;
-            float3 ng = geometryInfo.geometryNormal;
+            float3 ng = normalize(mul(geometryInfo.modelSpaceGeometryNormal, (float3x3)objectInstance.modelToWorld));
             // normal flipping 
             if(dot(ng,V) < 0.0)
             {
@@ -384,6 +389,7 @@
             
 
             float specularProbability = saturate(luminanceACES(kS));
+            
 
             float diffuseWeight = max(luminanceACES(surfaceInfo.color), 0.0);
             float specularWeight = specularProbability;
@@ -395,6 +401,11 @@
             max(specularWeight + diffuseContribution, 1e-5);
 
             specularProbability = clamp(specularProbability, 0.04, 0.96);
+            #if ENABLE_RAY_RECONSTRUCTION && !RR_PSR
+                if (g_rrActive && bounceCount == 0)
+                specularProbability = min(specularProbability,
+                1.0f - RR_PRIMARY_MIN_DIFFUSE_PROBABILITY);
+            #endif
             specularProbability = lerp(
             specularProbability,
             1.0,
@@ -403,6 +414,7 @@
 
             float xi_lobe = NextFloat(rng);
             float3 nextDirection;
+            rayState.lobeIsDiffuse = false;
             if (xi_lobe < specularProbability)
             {
                 float2 XiSpecular = NextFloat2(rng);
@@ -424,6 +436,7 @@
             }
             else
             {
+                rayState.lobeIsDiffuse = true;
                 float2 XiDiffuse = NextFloat2(rng);
                 #if DIFFUSE_METHOD == 1
                     float3 T, B;
@@ -506,7 +519,7 @@
             if (hitInfo.materialType == MATERIAL_TYPE_WATER) 
             {
                 WaterMaterial waterMat;
-                waterMat.SetUp(surfaceInfo, geometryInfo, direction, bounceCount, parallaxHeight);
+                waterMat.SetUp(surfaceInfo, geometryInfo, objectInstance, direction, bounceCount, parallaxHeight);
                 waterIOR = waterMat.IOR.x;
                 if (bounceCount == 0) rayState.primaryParallaxOffset = useFlatWaterGuide ? 0.0 : parallaxHeight;
             }
@@ -515,33 +528,46 @@
 
             float3 nextDirection;
             float lobeRoughness = 1.0f; // diffuse unless a reflection or refraction lobe is picked below
+            bool lobeIsDiffuse = false;
             float3 transmission = 1.0; // Initialize transmission - tracks how much light passes through the surface
             float3 N = surfaceInfo.normal;
             float3 V = -direction;
-            float3 ng = geometryInfo.geometryNormal;
+            float3 ng = normalize(mul(geometryInfo.modelSpaceGeometryNormal, (float3x3)objectInstance.modelToWorld));
             float3 F0 = surfaceInfo.F0;
             // squared roughness for brdf calculations
             // Path regularization: after a rough bounce, a glossy lobe is widened to cut glossy-to-glossy fireflies
+            bool isFullyOpaqueAlphaBlend = hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND && surfaceInfo.alpha >= 0.9999f;
+            bool isTransparentSurface = hitInfo.materialType == MATERIAL_TYPE_WATER || (hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND && !isFullyOpaqueAlphaBlend);
+            
             if (ROUGHNESS_REGULARIZATION > 0.0 && bounceCount > 0 && hitInfo.materialType != MATERIAL_TYPE_WATER && hitInfo.materialType != MATERIAL_TYPE_ALPHA_BLEND)
             surfaceInfo.roughness = max(surfaceInfo.roughness, ROUGHNESS_REGULARIZATION * rayState.lobeRoughness);
             float roughness = max(surfaceInfo.roughness * surfaceInfo.roughness, 0.0); 
-            // normal flipping 
+            // view based normal flipping
             if(dot(ng,V) < 0.0)
             {
                 ng = -ng;
             }
-            if(dot(N,V) < 0.0)
+               if(dot(N,V) < 0.0)
             {
                 N = -N;
             }
+
+            // Keep the primary shading normal; use the flat geometry normal on later path bounces.
+            // keep the bounces on transparents for refraction caustics
+            
+            if (bounceCount > 0 && !isTransparentSurface)
+            {
+                N = ng;
+            }
+            
             N = FixShadingNormal(ng, N);
             N = getBentNormal(ng, N, direction);
 
-            
 
             
-            
+
             // DLSS Ray Reconstruction guides of the primary surface (RayReconstruction.hlsl)
+       
             if (bounceCount == 0) rrWritePrimarySurfaceGuide(surfaceInfo.position, ng, N, V, surfaceInfo.roughness, surfaceInfo.color, surfaceInfo.metalness, F0);
             
             
@@ -567,12 +593,9 @@
             // you set the probability between 0.04 and 0.96 because of the typical F0 being 0.04 on most surfaces and that 0.04 gets filled in by fresnel
             // lerp towards 1.0 based on metalness since metals dont have a diffuse term
             float3 kS = fresnelSchlick(max(dot(V,H), 0.001), F0);
-            #if SPECULAR_PROBABILITY_MODE == 1
-                // Directional albedo is independent of the sampled microfacet, so the lobe weights vary less
-                float specularProbability = saturate(luminanceACES(SpecularDirectionalAlbedo(F0, surfaceInfo.roughness, dot(N, V))));
-            #else
-                float specularProbability = saturate(luminanceACES(kS));
-            #endif
+      
+            float specularProbability = saturate(luminanceACES(kS));
+            
 
             float diffuseWeight = max(luminanceACES(surfaceInfo.color), 0.0);
             float specularWeight = specularProbability;
@@ -581,14 +604,16 @@
             specularProbability = specularWeight /max(specularWeight + diffuseContribution, 1e-5);
 
             specularProbability = clamp(specularProbability, 0.04, 0.96);
+           
+   
+
             specularProbability = lerp(specularProbability,1.0,surfaceInfo.metalness);
 
             float alphaBlendOpacity = (surfaceInfo.alpha);
-            bool isFullyOpaqueAlphaBlend = hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND && surfaceInfo.alpha >= 0.9999f;
-            bool isTransparentSurface = hitInfo.materialType == MATERIAL_TYPE_WATER || (hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND && !isFullyOpaqueAlphaBlend);
+
             
             // DLSS Ray Reconstruction: a polished metal's guides describe what it reflects (RayReconstruction.hlsl)
-            if (bounceCount == 0) rrReplacePrimarySurface(hitInfo.materialType, surfaceInfo, ng, N, V, 1.0, inWater);
+            if (bounceCount == 0 && !isTransparentSurface) rrReplacePrimarySurface(hitInfo.materialType, surfaceInfo, ng, N, V, 1.0, inWater, 0.0f);
 
             bool rayRefractedGoesInside = false;
 
@@ -613,8 +638,8 @@
                 float sssEnergyFraction = isSSSVolume ? sssMaxProb - rrSSSAmount : 0.0;
             #endif
             float sssProbability = (1.0 - specularProbability) * sssEnergyFraction;
-            float diffuseProbability = isTransparentSurface ? 0.0f : max((1.0 - specularProbability - sssProbability), 1e-4);
-            float diffuseEnergyScale = 1.0 - sssEnergyFraction;
+            float diffuseProbability = isTransparentSurface ? 0.0f : max((1.0 - specularProbability), 1e-4);
+            float diffuseEnergyScale = 1.0;
             float directDiffuseWeight = isTransparentSurface
             ? max((1.0f - specularProbability) * surfaceInfo.alpha, 1e-4)
             : diffuseEnergyScale;
@@ -644,15 +669,22 @@
                 if (isTransparentSurface && !isCloud)
                 {
                     float eta = isWater
-                    ? (inWater ? waterIOR : 1.0f / waterIOR)
-                    : GlassInterfaceEta(hitInfo.frontFacing, inWater, waterIOR);
+                        ? (inWater ? waterIOR : 1.0f / waterIOR)
+                        : GlassInterfaceEta(hitInfo.frontFacing, inWater, waterIOR);
 
                     // DLSS Ray Reconstruction: still water and clear glass describe what they reflect or let through (RayReconstruction.hlsl)
-                    if (bounceCount == 0) rrReplacePrimarySurface(hitInfo.materialType, surfaceInfo, ng, N, V, eta, inWater);
+                    if (bounceCount == 0)
+                    {
+                        SurfaceInfo guideSurface = surfaceInfo;
+                        if (isWater) guideSurface.position = geometryPosition;
+                        rrReplacePrimarySurface(hitInfo.materialType, guideSurface, ng, N, V, eta, inWater, isWater ? parallaxHeight : 0.0f);
+                    }
                     #if RR_TRANSPARENT_GUIDES
                         // DLSS Ray Reconstruction: guides for what the pixel shows through the surface (RayReconstruction.hlsl)
                         if (bounceCount == 0) rrWriteTransparentPrimaryGuide(isWater ? geometryPosition : surfaceInfo.position, ng, N, V, surfaceInfo.roughness, surfaceInfo.color, surfaceInfo.alpha, eta, isWater);
                     #endif
+                    if (bounceCount == 0 && isWater)
+                    rrWriteWaterReflectionGuide(geometryPosition, geometryPreviousPosition, ng, N, direction);
                     float alpha = max(roughness, 0.0001f);
                     float3 microfacetNormalTS = SampleVNDFGGX(tangentView, alpha, XiSpec);
                     float3 microfacetNormal = normalize(microfacetNormalTS.x * T + microfacetNormalTS.y * B + microfacetNormalTS.z * N);
@@ -660,12 +692,18 @@
                     float cosThetaT;
                     float F_diel = DielectricFresnel(max(dot(V, microfacetNormal), 0.0f), eta, cosThetaT);
                     float opacity = saturate(surfaceInfo.alpha);
-                    float transmissionProbability = (1.0f - F_diel) * (1.0f - opacity);
+                    float reflectionProbability = F_diel;
+                    #if ENABLE_RAY_RECONSTRUCTION && RR_WATER_REFLECTION_SAMPLING && !RR_PSR
+                        if (g_rrActive && bounceCount == 0)
+                        reflectionProbability = max(F_diel, 0.5f);
+                    #endif
+                    float transmissionProbability = (1.0f - reflectionProbability) * (1.0f - opacity);
 
-                    if (Xi.x < F_diel)
+                    if (Xi.x < reflectionProbability)
                     {
                         nextDirection = reflect(direction, microfacetNormal);
                         lobeRoughness = surfaceInfo.roughness;
+                        rayColor *= F_diel / reflectionProbability;
                         if (dot(N, nextDirection) <= 0.0f || dot(ng, nextDirection) <= 0.0f)
                         {
                             rayColor = 0.0;
@@ -675,10 +713,11 @@
                             rayColor *= G1_SmithGGX(dot(N, nextDirection), surfaceInfo.roughness);
                         }
                     }
-                    else if (Xi.x < F_diel + transmissionProbability)
+                    else if (Xi.x < reflectionProbability + transmissionProbability)
                     {
                         nextDirection = refract(direction, microfacetNormal, eta);
                         lobeRoughness = surfaceInfo.roughness;
+                        rayColor *= (1.0f - F_diel) / (1.0f - reflectionProbability);
                         if (dot(nextDirection, nextDirection) < 1e-6f ||
                         dot(N, nextDirection) >= 0.0f || dot(ng, nextDirection) >= 0.0f)
                         {
@@ -698,16 +737,12 @@
                             {
                                 rayState.hitWater = !inWater;
                             }
-                            #if UNDERWATER_GLASS_MEDIUM
-                                else if (rayState.hitWater)
-                                {
-                                    rayState.inUnderwaterGlass = hitInfo.frontFacing;
-                                }
-                            #endif
+                           
                         }
                     }
                     else
                     {
+                        lobeIsDiffuse = true;
                         nextDirection = CosineHemisphereSampling(XiDiffuse, N);
                         if (dot(ng, nextDirection) <= 0.0f)
                         {
@@ -715,7 +750,7 @@
                         }
                         else
                         {
-                            rayColor *= diffuseBRDFLambert(N, nextDirection, V, surfaceInfo.color, surfaceInfo.metalness, surfaceInfo.roughness, surfaceInfo.F0, 0.0f) / (1.0f - F_diel);
+                            rayColor *= diffuseBRDFLambert(N, nextDirection, V, surfaceInfo.color, surfaceInfo.metalness, surfaceInfo.roughness, surfaceInfo.F0, 0.0f) / (1.0f - reflectionProbability);
                         }
                     }
                 }
@@ -727,32 +762,9 @@
                     
                     lobeRoughness = surfaceInfo.roughness;
                 }
-                #if !DISABLE_SSS_RANDOM_WALK
-                    else if (Xi.x < specularProbability + sssProbability)
-                    {
-                        // Use a diffuse boundary transition instead of Snell refraction.
-                        // The cosine factor cancels the cosine-hemisphere directional PDF.
-                        nextDirection = CosineHemisphereSampling(NextFloat2(rng), -ng);
-                        float3 sssBoundaryWeight = (1.0 - kS) * (1.0 - surfaceInfo.metalness) * sssEnergyFraction;
-                        rayColor *= sssBoundaryWeight / sssProbability;
-                        rayState.inSSSMedium = true;
-
-                        // Chiang et al. (2016) fit for apparent to single-scattering albedo.
-                        float3 apparentColor = saturate(surfaceInfo.color);
-                        float3 singleScatteringAlbedo = 1.0 - exp(-5.09406 * apparentColor+ 2.61188 * apparentColor * apparentColor- 4.31805 * apparentColor * apparentColor * apparentColor);
-                        // Near-constant scattering with stronger absorption in dark channels.
-                        rayState.sssSigmaT = 1.0 / (sssDistance * max(singleScatteringAlbedo, 0.05));
-                        rayState.sssSigmaS = rayState.sssSigmaT * singleScatteringAlbedo;
-                        rayState.sssMediumThickness = isAlphaTest ? 0.1 : 0.0;
-                        rayState.sssSlabOrigin = surfaceInfo.position;
-                        rayState.sssSlabNormal = -ng;
-                        rayState.sssSlabInstance = hitInfo.objectInstanceIndex;
-                        rayState.sssSlabQuad = hitInfo.primitiveId / 2;
-                    }
-                #endif
-                
                 else
                 { 
+                    lobeIsDiffuse = true;
                     #if DIFFUSE_METHOD == 1
                         float3 T, B;
                         BuildOrthonormalBasis(N, T, B);
@@ -992,8 +1004,10 @@
                 
                 rayState.rayDesc.Direction = nextDirection; 
                 rayState.lobeRoughness = lobeRoughness;
+                rayState.lobeIsDiffuse = lobeIsDiffuse;
                 if (dot(nextDirection, ng) < 0.0 && isTransparentSurface) ng = -ng;
                 rayState.rayDesc.Origin = offset_ray(isWater ? geometryPosition : surfaceInfo.position, ng);
+
 
                 // Update other ray properties
                 rayState.distance += hitInfo.rayT;
@@ -1048,6 +1062,22 @@
         return celestialRadiance + twinSunRadiance;
     }
 
+    bool IsBounceLimitTransparentHit(HitInfo hitInfo)
+    {
+        if (hitInfo.materialType != MATERIAL_TYPE_WATER && hitInfo.materialType != MATERIAL_TYPE_ALPHA_BLEND)
+        return false;
+
+        ObjectInstance objectInstance = objectInstances[hitInfo.objectInstanceIndex];
+        if ((objectInstance.flags & kObjectInstanceFlagClouds) ||
+        objectInstance.flags == (kObjectInstanceFlagAlphaTestThresholdHalf | kObjectInstanceFlagTextureAlphaControlsVertexColor))
+        return false;
+        if (hitInfo.materialType == MATERIAL_TYPE_WATER) return true;
+
+        GeometryInfo geometryInfo = GetGeometryInfo(hitInfo, objectInstance);
+        SurfaceInfo surfaceInfo = MaterialVanilla(hitInfo, geometryInfo, objectInstance);
+        return surfaceInfo.alpha < 0.9999f;
+    }
+
     float3 RenderRay(RayDesc rayDesc, out float outputDistance, out float3 outputMotion, in float2 pixelPos, inout float firstHitDist)
     {
         RayQuery<RAY_FLAG_NONE> q;
@@ -1078,6 +1108,7 @@
             baseSeed ^= g_view.frameCount * 0x9E3779B9u;
             baseSeed ^= pathStep * 0x85EBCA6Bu;
             rng.state = PCG_Hash(uint3(baseSeed, g_view.frameCount, pathStep));
+            rayState.lobeIsDiffuse = false;
             // Only the camera ray needs opaque triangles exposed as candidates for back-face rejection.
             uint rayFlags = RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
             if (i == 0) rayFlags |= RAY_FLAG_FORCE_NON_OPAQUE;
@@ -1094,6 +1125,25 @@
             }
 
             bool hitSurface = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+            #if WHITE_FURNACE != 1
+                // At the last surface vertex, look straight through transparent layers instead
+                // of sampling a lobe whose continuation would be discarded by the bounce limit.
+                if (!wasInSSSMedium && i == MAX_BOUNCES - 1 && hitSurface &&
+                IsBounceLimitTransparentHit(GetCommittedHitInfo(q)))
+                {
+                    q.TraceRayInline(SceneBVH, rayFlags | RAY_FLAG_FORCE_NON_OPAQUE, rayState.instanceMask, rayState.rayDesc);
+                    while (q.Proceed())
+                    {
+                        HitInfo hitInfo = GetCandidateHitInfo(q);
+                        if (!(i == 0 && hitInfo.materialType == MATERIAL_TYPE_OPAQUE && !hitInfo.frontFacing) &&
+                        AlphaTestHitLogic(hitInfo) && !IsBounceLimitTransparentHit(hitInfo))
+                        {
+                            q.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                    hitSurface = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                }
+            #endif
             float surface = rayDesc.TMax;
             if (hitSurface)
             {
@@ -1206,7 +1256,7 @@
                         GeometryInfo exitGeometry = GetGeometryInfo(exitHit, exitObject);
                         SurfaceInfo exitSurface = MaterialVanilla(exitHit, exitGeometry, exitObject);
                         if (exitSurface.subsurface <= 0.0f) break;
-                        exitNormal = exitGeometry.geometryNormal;
+                        exitNormal = normalize(mul(exitGeometry.modelSpaceGeometryNormal, (float3x3)exitObject.modelToWorld));
                         if (dot(exitNormal, rayState.rayDesc.Direction) < 0.0) exitNormal = -exitNormal;
                     }
 
@@ -1302,7 +1352,7 @@
                 if(rayState.hitWater)
                 {
                     // basic beers law absorption for a performant water solution for now
-                    rayState.throughput *= calcTransmittance(q.CandidateTriangleRayT(), getMediaExtinction(MEDIA_TYPE_WATER).rgb); 
+                    rayState.throughput *= max(calcTransmittance(hitSurface ? surface : rayState.rayDesc.TMax, getMediaExtinction(MEDIA_TYPE_WATER).rgb), 0.001);
                 }
 
                 float tEnd = min(surface, volumeExit);
@@ -1524,14 +1574,14 @@
                 }
             }
 
-            rrNoteBounceLobe(i, rayState.lobeRoughness, rayState.rayDesc.Origin, rayState.inSSSMedium); // DLSS Ray Reconstruction: hit distances (RayReconstruction.hlsl)
+            rrNoteBounceLobe(i, rayState.lobeRoughness, rayState.lobeIsDiffuse, rayState.rayDesc.Origin, rayState.inSSSMedium); // DLSS Ray Reconstruction: hit distances (RayReconstruction.hlsl)
             if (!wasInSSSMedium)
             {
                 ++i;
                 if (rayState.inSSSMedium) sssSteps = 0;
             }
             
-           
+            
             
             
             // Russian Roullete
@@ -1557,7 +1607,7 @@
         outputMotion = primaryMotion;
 
 
-            
+        
         return rayState.color;
     }
 #endif

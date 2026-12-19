@@ -29,7 +29,7 @@
 #define WHITE_FURNACE 0
 
 // If enabled, water will have its alpha channel enabled allowing diffuse contribution, otherwise alpha will be 0.
-#define ENABLE_WATER_DIFFUSE 1
+#define ENABLE_WATER_DIFFUSE 0
 
 // This will enable an HDR color space to use with your HDR monitor
 // This WILL require an external plugin like Reshade or Special K
@@ -55,7 +55,7 @@
 // Artistic peak-channel ACES contrast around middle gray: 1.0 disables the grade; lower values compress the range.
 // Must be positive.
 #ifndef ACES_CONTRAST
-#define ACES_CONTRAST 0.85
+#define ACES_CONTRAST 0.81
 #endif
 
 // Softly compress saturated ACES display colors toward gray instead of clipping each channel.
@@ -73,10 +73,10 @@
 #define DISABLE_RASTER_OBJECTS 0
 
 // Lighting Parameters
-#define SUN_AZIMUTH                (0.2)                   // Vanilla: 0.0
+#define SUN_AZIMUTH                (0.7)                   // Vanilla: 0.0
 
 // The sun's zenith angle in radians
-#define SUN_ZENITH                (0.78)                   // Vanilla: 0.0, BetterRTX: PI / 4
+#define SUN_ZENITH                (PI / 4)                   // Vanilla: 0.0, BetterRTX: PI / 4
 
 
 #define CHROMATIC_ABERRATION_INTENSITY 0.01
@@ -116,7 +116,7 @@
 #define SUN_DISC_EDGE_SOFTNESS 0.08f
 #define SUN_DISC_LIMB_DARKENING 0.6f
 #define SUN_DISC_INTENSITY 25.0f
-#define SUN_INTENSITY 11.5
+#define SUN_INTENSITY 12.75
 #define RAIN_SUN_INTENSITY_MULTIPLIER 0.045
 #define RAIN_BLOOM_BOOST 1.6
 #define COMPUTE_BLOOM_STRENGTH 0.175f
@@ -129,7 +129,7 @@
 
 #define POINT_LIGHT_SHADOW_SAMPLES 1
 #define POINT_LIGHT_SHADOW_RADIUS 0.0325
-#define EMISSION_STENGTH  3.5
+#define EMISSION_STENGTH  3.35
 
 #define POINT_LIGHT_INTENSITY 50.0
 // Integer distances in blocks: inverse-square falloff is unchanged until the fade starts.
@@ -157,7 +157,7 @@
 // Deterimines whether or not the diffuse BRDF should use the accurate or fast calutlation
 // 0 = fast     (Less accurate but higher performing)
 // 1 = accurate (The correct shading model but slower)
-#define USE_ACCURATE_DIFFUSE_BRDF 1
+#define USE_ACCURATE_DIFFUSE_BRDF 0
 static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define VL_FOG_STEPS 6
 #define MAX_FOG_DISTANCE  128
@@ -169,7 +169,7 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define DAY_SUN_COLOR float4(1.0,0.95,0.925, 1.05)
 #define NOON_SUN_COLOR float4(1.0,0.95,0.925, 1.0)
 #define SUNRISE_SUN_COLOR float4(1.0,0.95,0.925, 1.05)
-#define MOON_COLOR float4(0.0624, 0.1196, 0.2745, 0.46)
+#define MOON_COLOR float4(0.0624, 0.1196, 0.2745, 0.49)
 
 // Half-width of the sun/moon crossfade, expressed as the sun direction's vertical component.
 // Must be positive; 0.05 corresponds to approximately 2.9 degrees on either side of the horizon.
@@ -179,22 +179,22 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 
 // End dimension settings
 #define ENABLE_END_SUNLIGHT 1
-#define END_SUN_COLOR float3(0.658,0.121,0.573)
+#define END_SUN_COLOR float3(0.738,0.081,0.473)
 #define END_SUN_RADIUS 0.135f
 #define END_SUN_DIRECTION normalize(float3(0.85, .48, 1.515))
-#define END_SUN_INTENSITY 1.65
+#define END_SUN_INTENSITY 2.165
 #define END_SUN_DISC_SIZE 0.091f // Size of the celestiabl body in the end
-#define END_SUN_DISC_INTENSITY 100.0 // Recommended you keep this low as it can screw with indirect lighting 
+#define END_SUN_DISC_INTENSITY 82.0 // Recommended you keep this low as it can screw with indirect lighting 
 #define USE_ALTERNATE_END_SUN_DISC_COLOR 0
 #define END_SUN_DISC_COLOR float3(1.08,0.421,0.04)
 
 #define USE_END_TWIN_SUNS 1
 #define END_TWIN_SUN_RADIUS 0.0165f
 #define END_TWIN_SUN_DIRECTION normalize(float3(-0.35, 1.68, 4.4715))
-#define END_TWIN_SUN_INTENSITY 8
+#define END_TWIN_SUN_INTENSITY 14
 #define END_TWIN_SUN_DISC_SIZE 0.021f
-#define END_TWIN_SUN_DISC_INTENSITY 45.0
-#define END_TWIN_SUN_COLOR float3(0.458,0.521,0.973)
+#define END_TWIN_SUN_DISC_INTENSITY 21.0
+#define END_TWIN_SUN_COLOR float3(0.258,0.521,0.973)
 #define DRAW_END_SUN_DISCS 1
 
 #define END_RAYLEIGH_MULT 1.55
@@ -202,7 +202,7 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define END_HORIZON_COLOR float3(0.432, 0.2244, 0.515)
 #define END_GROUND_COLOR float3(0.052, 0.00144, 0.0115)
 #define END_MIE_COLOR float4(0.311, 0.1437, 0.2775, 0.68)
-#define ORIGINAL_END_SKY_INTENSITY 0.35
+#define ORIGINAL_END_SKY_INTENSITY 0.035
 
 // End fog
 #define OVERRIDE_RP_END_SCATTERING 0
@@ -237,11 +237,28 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define RR_DISABLE_PATH_TRACED_FOG 1
 #endif
 
+// Cheap aerial perspective, independent of the path-traced participating medium.
+#ifndef ENABLE_AERIAL_PERSPECTIVE
+#define ENABLE_AERIAL_PERSPECTIVE 1
+#endif
+
+// Distance in blocks before haze begins.
+#define AERIAL_PERSPECTIVE_START_DISTANCE 8.0f
+// Extinction per block at full density.
+#define AERIAL_PERSPECTIVE_DENSITY 0.0045f
+// Prevent unbounded fog integration and keep a little distant contrast.
+#define AERIAL_PERSPECTIVE_MAX_DISTANCE 512.0f
+#define AERIAL_PERSPECTIVE_MAX_OPACITY 0.85f
+// 0 ignores resource-pack height fog; 1 uses it exclusively.
+#define AERIAL_PERSPECTIVE_HEIGHT_FOG_WEIGHT 0.5f
+// Artistic brightness for the sky radiance used as haze inscatter.
+#define AERIAL_PERSPECTIVE_SKY_INTENSITY 0.8f
+
 // DLSS Ray Reconstruction Tuning
 
 #define RR_MIRROR_ROUGHNESS        0.1f   // Surfaces smoother than this are tracked as mirror-like (0.0-1.0)
-#define RR_MIRROR_MIN_SHARE         0.5f   // Minimum fraction of surface albedo that must be specular (0.0-1.0)
-#define RR_MAX_MIRROR_VERTICES      3u     // Maximum depth of mirror-chain tracking (1-6 recommended)
+#define RR_MIRROR_MIN_SHARE         0.15f   // Minimum fraction of surface albedo that must be specular (0.0-1.0)
+#define RR_MAX_MIRROR_VERTICES      4u     // Maximum depth of mirror-chain tracking (1-6 recommended)
 
 //sky intensity multipliers
 #define RAYLEIGH_MULT                  1.0 //brightness of the sky
@@ -253,12 +270,14 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define SKY_MULTISCATTER_MODE 1
 #endif
 
+#define MARS_ATMOSPHERE 0
+
 // Artistic multiplier for moonlight scattered through the experimental atmosphere.
-#define MOON_SKY_SCATTERING_BOOST 4.0
+#define MOON_SKY_SCATTERING_BOOST 0.3
 
 #define NIGHT_INTENSITY                0.02 //brightness of the night sky
 #define NIGHT_INDIRECT_INTENSITY       0.35  //brightness of the night sky light without affecting actual intensity
-#define ATMOSPHERE_TURBIDITY           2.3f
+#define ATMOSPHERE_TURBIDITY           1.2f
     
 
 //sky zenith colors
@@ -311,19 +330,19 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 #define WAVE_OCTAVE_MIX_WEIGHT                              (0.326)
 #define WAVE_PULL                                           (0.34235)
 
-#define WAVE_STEEPNESS 0.08
-#define WAVE_HEIGHT  0.035
-#define WAVE_BASE_WAVELENGTH 4.8f
-#define WAVE_COUNT 8
+#define WAVE_STEEPNESS 0.01
+#define WAVE_HEIGHT  0.075
+#define WAVE_BASE_WAVELENGTH 5.8f
+#define WAVE_COUNT 7
 
 // Gerstner Micro Wave Details (Inter-octave ripples and high-frequency capillary texture)
 #define ENABLE_MICRO_WAVES          1       // 1 = Enable micro wave details between octaves, 0 = base octaves only
 #define WAVE_MICRO_WAVES_PER_OCTAVE 2       // Number of intermediate micro waves between each octave (1 or 2)
-#define WAVE_MICRO_AMPLITUDE_MULT   0.25f   // Amplitude scale of micro waves relative to parent octave
-#define WAVE_MICRO_FREQUENCY_MULT   2.55f   // Frequency multiplier for the in-between micro waves
+#define WAVE_MICRO_AMPLITUDE_MULT   0.30f   // Amplitude scale of micro waves relative to parent octave
+#define WAVE_MICRO_FREQUENCY_MULT   1.65f   // Frequency multiplier for the in-between micro waves
 #define WAVE_MICRO_STEEPNESS        0.015f   // Sharpness / steepness factor for micro wave crests
 #define WAVE_MICRO_CHOP_ANGLE       65.15f   // Directional cross-angle offset (radians) creating 2D surface chop
-#define WAVE_MICRO_SPEED_MULT       1.20f   // Capillary phase velocity multiplier
+#define WAVE_MICRO_SPEED_MULT       1.90f   // Capillary phase velocity multiplier
 
 // Water Parallax (POM)
 #define ENABLE_WATER_PARALLAX 1
@@ -332,6 +351,8 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 
 // if disabled, only the primary ray will get normals
 #define NORMALS_IN_REFLECTION 1
+#define NORMAL_MAP_STRENGTH 1.0f       // Keep source detail; lighting is compensated with the geometry/shading-normal correction.
+#define NORMAL_MAP_ROUGHNESS_SCALE 0.25f // Converts normal/height-map slope into microfacet roughness.
 
 #define AGX_MIN_EV -17.645
 #define AGX_MAX_EV 5.0
@@ -346,22 +367,22 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 
 // Target scene-linear gray and additional exposure in stops, for both tonemappers.
 #define TARGET_EXPOSURE_EV 0.18
-#define EXPOSURE_COMPENSATION_EV 0.35
+#define EXPOSURE_COMPENSATION_EV 0.45
 
 // Fraction of histogram tiles included, from darkest to brightest.
-#define EXPOSURE_PERCENTILE 0.75
+#define EXPOSURE_PERCENTILE 0.65
 
 // Blend toward the full arithmetic mean to make bright areas affect exposure more.
 // 0 restores percentile-only metering; 1 uses the full mean.
-#define EXPOSURE_HIGHLIGHT_METERING 0.45
+#define EXPOSURE_HIGHLIGHT_METERING 0.65
 
 // Minimum scene luminance that auto-exposure will adapt down to.
 // Raise to keep dark scenes darker; lower to allow more adaptation. Must be positive.
 #define MIN_ADAPTATION_LUMINANCE 0.005
 
 // Exposure adaptation time constants in seconds. Both must be positive.
-#define EXPOSURE_ADAPT_BRIGHT_SECONDS 0.5
-#define EXPOSURE_ADAPT_DARK_SECONDS 0.8
+#define EXPOSURE_ADAPT_BRIGHT_SECONDS 0.7
+#define EXPOSURE_ADAPT_DARK_SECONDS 1.1
 
 // Center-weighted metering bias: increases the importance of tiles near the screen center (player gaze).
 #define CENTER_METERING_STRENGTH 4.0
@@ -380,7 +401,7 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 // Glossy and diffuse bounces see the mean of the star field and no moon disc (the moon still lights
 // them through its direct light sample). Removes the glitter of metals and rough surfaces at night;
 // mirror-like surfaces keep every star. 0 = stars and moon on every bounce, as before.
-#define PREFILTER_SKY_ON_ROUGH_BOUNCES 1
+#define PREFILTER_SKY_ON_ROUGH_BOUNCES 0
 
 // DLSS Ray Reconstruction through the RTXBoost mod (see RR-SUPPORT.md).
 // Only active while RTXBoost has RR turned on, otherwise the pack renders as usual.
@@ -432,24 +453,44 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 // Secondary bounces: minimum roughness as a fraction of the previous lobe's roughness (diffuse = 1).
 // Cuts glossy-to-glossy fireflies. 0 = off.
 #ifndef ROUGHNESS_REGULARIZATION
-#define ROUGHNESS_REGULARIZATION 0.5
+#define ROUGHNESS_REGULARIZATION 0.0
 #endif
 
-// Water and glass: RR's albedo guide describes what is seen through the surface (one extra
-// ray per water / glass pixelin RR mode). 0 = the surface's own colour, as before.
-#define RR_TRANSPARENT_GUIDES 0
+// Water and glass: RR's albedo guide describes what is seen through the surface, using a
+// probe that can trace through multiple interfaces. 0 = the surface's own colour, as before.
+#ifndef RR_TRANSPARENT_GUIDES
+#define RR_TRANSPARENT_GUIDES 1
+#endif
 
 // Use background surface depth and motion for primary fog-scattered rays in RR mode.
-#define RR_FOG_BACKGROUND_MOTION 1
+#define RR_FOG_BACKGROUND_MOTION 0
 
 // Reduce primary air-fog direct-light noise in RR mode at the cost of an extra shadow ray.
-#define RR_FOG_DIRECT_SAMPLING 1
+#define RR_FOG_DIRECT_SAMPLING 0
 
-/// Polished metal, still water and glass at grazing angles in RR mode: the guides describe the first
-// rough surface seen in the reflection or under the water, so RR keeps that image sharp (up to three
-// extra rays per mirror-like pixel, about 3-4 % FPS on an RTX 3050).
+// Polished metal, water and glass at grazing angles in RR mode: the guides describe the first rough
+// reflected surface. Water also probes its transmitted background for the diffuse albedo guide.
 // 0 = guides of the mirror surface itself.
+#ifndef RR_PSR
 #define RR_PSR 0
+#endif
+
+// With PSR off, trace a reflected water ray for RR's version 3 specular guides.
+#ifndef RR_WATER_REFLECTION_GUIDE
+#define RR_WATER_REFLECTION_GUIDE 0
+#endif
+
+// With PSR off, favor primary water and glass reflections in RR mode and compensate their path weights.
+#ifndef RR_WATER_REFLECTION_SAMPLING
+#define RR_WATER_REFLECTION_SAMPLING 1
+#endif
+
+// In RR mode, allocate at least this much of a primary opaque surface's split to diffuse sampling.
+// Diffuse paths carry contact-shadow and corner detail through RR's diffuse guides. The normal
+// metalness blend still raises the specular share to 1 for fully metallic surfaces.
+#ifndef RR_PRIMARY_MIN_DIFFUSE_PROBABILITY
+#define RR_PRIMARY_MIN_DIFFUSE_PROBABILITY 0.95f
+#endif
 
 // Glossy surfaces in RR mode: the specular hit distance follows mirror-like bounces up to the first
 // rough surface instead of ending after the first bounce.
@@ -459,13 +500,16 @@ static const bool useFastBRDFApprox =  USE_ACCURATE_DIFFUSE_BRDF;
 // 0 = single scattering only.
 #define RR_SPEC_ALBEDO_MULTISCATTER 1
 
-// RR mode: the guides also carry the diffuse hit distance (how far the diffuse bounce off the
-// surface travelled), meant to help RR keep contact shadows and corners. Costs one probe ray on pixels
-// whose path did not bounce diffusely this frame (3-7 % FPS on an RTX 3050). Off by default: with the
-// 2026-11 driver's RR model the picture did not change at all, not even with the distance forced to 0
-// or to "far" everywhere. Needs RTXBoost 1.5.0 or newer; older versions ignore it.
+// RR mode: the guides also carry RTXBoost's custom diffuse hit distance (how far the diffuse bounce
+// off the surface travelled), meant to help RR keep contact shadows and corners. This is not a
+// documented NVIDIA DLSS-RR input. Costs one probe ray on pixels whose path did not bounce diffusely
+// this frame (3-7 % FPS on an RTX 3050). Off by default: with the 2026-11 driver's RR model the
+// picture did not change at all, not even with the distance forced to 0 or to "far" everywhere. Needs
+// RTXBoost 1.5.0 or newer; older versions ignore it.
 // 0 = specular hit distance only.
+#ifndef RR_DIFFUSE_HITDIST
 #define RR_DIFFUSE_HITDIST 0
+#endif
 
 
 #define END_PORTAL_WORLD_SPACE                              1 

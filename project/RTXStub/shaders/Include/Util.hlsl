@@ -595,7 +595,7 @@ float saturatedLinearRemapZeroToOne(in float value, in float zeroValue, in float
 float getBiomeAdjustedRainLevel()
 {
     if (isInNether() || isInEnd()) return 0.0;
-    
+
     return min(g_view.rainLevel, g_view.skyColorBlend);
 }
 

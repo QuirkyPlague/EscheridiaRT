@@ -461,7 +461,7 @@
     }
 
     
-
+    /*
     void VL_FOG(float3 pos, float3 dir, float hitDist, float3 lightDir, bool hitWater, in PathRNG rng,  inout float3 color) {
         //calculate steps and distance
         const int volumetricSteps = VL_FOG_STEPS;
@@ -518,5 +518,6 @@
         }
         color = color * transmittance + totalScattering;
     }
+    */
 
 #endif //FOG_HLSL

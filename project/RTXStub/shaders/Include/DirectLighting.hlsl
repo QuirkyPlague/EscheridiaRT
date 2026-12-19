@@ -128,11 +128,12 @@
 
         float3 specularBRDF = (fresnelSchlick(VdotH, F0) * D * G) / (4.0 * NdotV * NdotL);
         float shadingNormalCorrection = ShadingNormalCorrectionRadiance(L, V, Ng, N);
-        float3 BRDF = ((diffuseBRDF) + specularBRDF);
+        float3 BRDF = diffuseBRDF + specularBRDF;
 
         float pdfSun = max(PDF_SunCone(isTwinSun), 1e-4);
        
         light.color = LinearSRGBToACEScg(light.color * fogExtinction * payload.glassTransmission) * light.intensity;
+        light.color = inNether ? 0.0 : light.color;
         
         light.radiance += light.color * BRDF * NdotL * light.shadowTransmittance / pdfSun;
         return light;

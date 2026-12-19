@@ -72,18 +72,20 @@
         float3 barycentric;
 
         // TBN
-        float3 tangent;
-        float3 bitangent;
-        float3 geometryNormal; // world space geometry normal
-        float3 modelNormal;
+        float3 modelSpaceGeometryTangent;
+        float3 modelSpaceGeometryBitangent;
+        float3 modelSpaceGeometryNormal;
 
         // Vertex attributes
-        float3 position;
-        float3 vertexNormal; // May be invalid for certain objects, check if normalByteOffset is not 0
+        float3 modelSpacePosition;
+        float3 modelSpaceVertexNormal; // May be invalid for certain objects, check if normalByteOffset is not 0
         float4 color;
         float2 uv0;
+        // float2 uv1;
+        // float2 uv2;
+        // float2 uv3;
         uint pbrTextureDataIndex; // Optional, equals to kInvalidPBRTextureHandle if inapplicable.
-        float3 previousPosition; // Optional, equals to 0 by default. Check for kObjectInstanceFlagHasMotionVectors flag to see if it's applicable.
+        float3 modelSpacePreviousPosition; // Optional, equals to 0 by default. Check for kObjectInstanceFlagHasMotionVectors flag to see if it's applicable.
     };
 
     GeometryInfo GetGeometryInfo(HitInfo hitInfo, ObjectInstance objectInstance) {
@@ -110,28 +112,28 @@
         float3 positions[3];
         geometryInfo.uv0 = 0..xx;
         geometryInfo.color = 0..xxxx;
-        geometryInfo.position = 0..xxx;
-        geometryInfo.previousPosition = 0..xxx;
-        geometryInfo.vertexNormal = 0..xxx;
+        geometryInfo.modelSpacePosition = 0..xxx;
+        geometryInfo.modelSpacePreviousPosition = 0..xxx;
+        geometryInfo.modelSpaceVertexNormal = 0..xxx;
 
         [unroll]
         for (uint i = 0; i < 3; ++i)
         {
             // Note: use vertexOffsetInBaseVertices for vanilla vertexBuffers and vertexOffsetInParallelVertices for custom buffers (face buffers and irradiance cache)
             uint address = (vertices[i] + objectInstance.vertexOffsetInBaseVertices) * objectInstance.vertexStride;
-            
-            positions[i] = vertexBuffer.Load<float16_t4>(address + positionByteOffset).xyz;
-            geometryInfo.position += geometryInfo.barycentric[i] * positions[i];
+
+            positions[i] = vertexBuffer.Load<float16_t3>(address + positionByteOffset);
+            geometryInfo.modelSpacePosition += geometryInfo.barycentric[i] * positions[i];
 
             // TODO: sometimes the game may not supply motion vector offset, in that case do we also check for `previousPositionOffset != 0`
             // or should this be left as is, since in that case it will use offset of 0 which is a curent frame position?
             if (objectInstance.flags & kObjectInstanceFlagHasMotionVectors)
             {
-                geometryInfo.previousPosition += geometryInfo.barycentric[i] * vertexBuffer.Load<float16_t4>(address + previousPositionOffset).xyz;
+                geometryInfo.modelSpacePreviousPosition += geometryInfo.barycentric[i] * vertexBuffer.Load<float16_t3>(address + previousPositionOffset);
             }
 
             geometryInfo.color += geometryInfo.barycentric[i] * unpackVertexColor(vertexBuffer.Load(address + colorByteOffset));
-            geometryInfo.vertexNormal += geometryInfo.barycentric[i] * unpackNormal(vertexBuffer.Load(address + normalByteOffset)).xyz;
+            geometryInfo.modelSpaceVertexNormal += geometryInfo.barycentric[i] * unpackNormal(vertexBuffer.Load(address + normalByteOffset)).xyz;
             uvs[i] = unpackVertexUV(vertexBuffer.Load(address + uv0ByteOffset), objectInstance.flags & kObjectInstanceFlagUsesUvBiasPacking);
             geometryInfo.uv0 += geometryInfo.barycentric[i] * uvs[i];
         }
@@ -139,9 +141,28 @@
         // Catch cases where vertex color is not provided (block breaking overlay).
         if (!colorByteOffset) geometryInfo.color = 1;
 
-        geometryInfo.modelNormal = normalize(cross((positions[1] - positions[0]), (positions[2] - positions[0])));
+        // Block breaking overlay has a different vertex format which uses full float32 instead of float16 for geometry position, so we have to read position for it here, as a special case.
+        const bool isBlockBreakingOverlay = objectInstance.flags == (kObjectInstanceFlagAlphaTestThresholdHalf | kObjectInstanceFlagTextureAlphaControlsVertexColor);
+        if (isBlockBreakingOverlay) {
+            geometryInfo.modelSpacePosition = 0..xxx;
+            [unroll]
+            for (uint i = 0; i < 3; ++i)
+            {
+                uint address = (vertices[i] + objectInstance.vertexOffsetInBaseVertices) * objectInstance.vertexStride;
+
+                positions[i] = vertexBuffer.Load<float3>(address + positionByteOffset);
+                geometryInfo.modelSpacePosition += geometryInfo.barycentric[i] * positions[i];
+            }
+        }
+
+        geometryInfo.modelSpaceGeometryNormal = normalize(cross((positions[1] - positions[0]), (positions[2] - positions[0])));
+        // vertexNormal = normalize(vertexNormal); // Vertex normal is not normalized as GeometryInfo is meant to pass raw attribute values.
 
         // To compute tangent and bitangent (aligned to UV), we have to solve for T and B from:
+
+        // |T.x, B.x|                                |v1.x-v0.x, v2.x-v0.x|
+        // |T.y, B.y| * |uv1.x-uv0.x, uv2.x-uv0.x| = |v1.y-v0.y, v2.y-v0.y|
+        // |T.z, B.z|   |uv1.y-uv0.y, uv2.y-uv0.y|   |v1.z-v0.z, v2.z-v0.z|
 
         // In general form: A * B = C
         // Solution: A = C * transpose(inverse(transpose(B)))
@@ -156,10 +177,10 @@
             // If UV change is not sufficient enough to find T and B, use arbitrary vectors instead.
             // Fixes NANs in end portal.
 
-            float3 helperVec = abs(dot(float3(0, 1, 0), geometryInfo.modelNormal)) > 0.99 ? float3(1, 0, 0) : float3(0, 1, 0);
+            float3 helperVec = abs(dot(float3(0, 1, 0), geometryInfo.modelSpaceGeometryNormal)) > 0.99 ? float3(1, 0, 0) : float3(0, 1, 0);
 
-            geometryInfo.tangent = cross(geometryInfo.modelNormal, helperVec);
-            geometryInfo.bitangent = cross(geometryInfo.modelNormal, geometryInfo.tangent);
+            geometryInfo.modelSpaceGeometryTangent = cross(geometryInfo.modelSpaceGeometryNormal, helperVec);
+            geometryInfo.modelSpaceGeometryBitangent = cross(geometryInfo.modelSpaceGeometryNormal, geometryInfo.modelSpaceGeometryTangent);
         }
         else
         {
@@ -173,16 +194,13 @@
             float3 dPos1 = positions[1] - positions[0];
             float3 dPos2 = positions[2] - positions[0];
 
-            geometryInfo.tangent = dUV2.y * dPos1 - dUV1.y * dPos2;
-            geometryInfo.bitangent = dUV1.x * dPos2 - dUV2.x * dPos1;
+            geometryInfo.modelSpaceGeometryTangent = dUV2.y * dPos1 - dUV1.y * dPos2;
+            geometryInfo.modelSpaceGeometryBitangent = dUV1.x * dPos2 - dUV2.x * dPos1;
         }
         // Tip: tangent and bitangent can be pre-calculated from CalculateFaceData pass and stored in faceDataBuffers.
-        geometryInfo.tangent = safeNormalize(geometryInfo.tangent, float3(1, 0, 0));
-        geometryInfo.bitangent = safeNormalize(geometryInfo.bitangent, float3(0, 1, 0));
+        geometryInfo.modelSpaceGeometryTangent = normalize(geometryInfo.modelSpaceGeometryTangent);
+        geometryInfo.modelSpaceGeometryBitangent = normalize(geometryInfo.modelSpaceGeometryBitangent);
 
-        // get the worldspace geometry normal from the model normal
-        geometryInfo.geometryNormal = normalize(mul(geometryInfo.modelNormal,(float3x3)objectInstance.modelToWorld));
-        
         geometryInfo.pbrTextureDataIndex = PBRTextureIdByteOffset ? 
         vertexBuffer.Load<uint>((vertices[0] + objectInstance.vertexOffsetInBaseVertices) * objectInstance.vertexStride + PBRTextureIdByteOffset) // TODO: is `& 0xffff` needed?
         : kInvalidPBRTextureHandle;
@@ -276,7 +294,7 @@
         float4 tex1;
         if (objectInstance.secondaryTextureIdx != 0xffff)
         {
-            tex1 = textures[objectInstance.secondaryTextureIdx].SampleLevel(pointSampler, uv, 0);
+            tex1 = textures[objectInstance.secondaryTextureIdx].SampleLevel(defaultSampler, uv, 0);
 
             // MASKED_MULTITEXTURE
             if (objectInstance.flags & kObjectInstanceFlagMaskedMultiTexture)
@@ -310,7 +328,7 @@
             if (objectInstance.tertiaryTextureIdx != 0xffff && (actorMaterial & kMaterialActorMultiTexture))
             {
                 // applyMultitextureAlbedo()
-                float4 tex2 = textures[objectInstance.tertiaryTextureIdx].SampleLevel(pointSampler, uv, 0);
+                float4 tex2 = textures[objectInstance.tertiaryTextureIdx].SampleLevel(defaultSampler, uv, 0);
 
                 alpha = tex1.a;
                 color.rgb = lerp(color.rgb, tex1.rgb, tex1.a);
@@ -373,17 +391,81 @@
         }
     }
 
+    // Flipbook textures still get the packed height normals flag, but every animation
+    // tick the game copies the raw heightmap frame into the packed tile, so the texel
+    // is just a grey height (r = g = b, a = 1). Decoding that as edge steps gives the
+    // same step on all four sides and every pixel gets its own bevel.
+    // Real packed data is never grey with alpha 1 (it would need three equal steps
+    // and a fourth of exactly +1), so in that case rebuild the steps from the
+    // neighbouring heights, kept inside this face's tile.
+    // Single-channel heightmaps come through with the height copied into all four
+    // channels, so alpha equal to red counts too (and alpha 0, just in case).
+    bool IsGrayscaleHeightSample(float4 sampleValue)
+    {
+        bool rgbIsGreyscale = sampleValue.r == sampleValue.g && sampleValue.g == sampleValue.b;
+        bool alphaIsHeightChannel = sampleValue.a == sampleValue.r || sampleValue.a == 0.0 || sampleValue.a == 1.0;
+        return rgbIsGreyscale && alphaIsHeightChannel;
+    }
+
+    float4 SamplePixelEdgeNormals(
+    Texture2D heightAtlas,
+    float2 uv,
+    float2 tileMin,
+    float2 tileMax,
+    float2 texelSize){
+        float4 packed = heightAtlas.SampleLevel(pointSampler, uv, 0);
+
+        if (!IsGrayscaleHeightSample(packed))
+            return mad(packed, 2.0, -1.0);
+
+        float2 minUv = tileMin + texelSize * 0.5;
+        float2 maxUv = max(tileMax - texelSize * 0.5, minUv);
+
+        float2 dx = float2(texelSize.x, 0.0);
+        float2 dy = float2(0.0, texelSize.y);
+
+        float4 leftTexel = heightAtlas.SampleLevel(pointSampler, clamp(uv - dx, minUv, maxUv), 0);
+        float4 rightTexel = heightAtlas.SampleLevel(pointSampler, clamp(uv + dx, minUv, maxUv), 0);
+        float4 upTexel = heightAtlas.SampleLevel(pointSampler, clamp(uv - dy, minUv, maxUv), 0);
+        float4 downTexel = heightAtlas.SampleLevel(pointSampler, clamp(uv + dy, minUv, maxUv), 0);
+
+        bool neighboursAreGrayscale =
+            IsGrayscaleHeightSample(leftTexel) &&
+            IsGrayscaleHeightSample(rightTexel) &&
+            IsGrayscaleHeightSample(upTexel) &&
+            IsGrayscaleHeightSample(downTexel);
+        if (!neighboursAreGrayscale)
+            return mad(packed, 2.0, -1.0);
+
+        // A flat texel of real packed data is four equal values as well. Packed
+        // neighbours agree on the edge they share (both steps add up to 1 once
+        // encoded), raw heights almost never do, so keep those as packed.
+        const float edgeAgreementTolerance = 2.0 / 255.0;
+        bool isFlatPackedData =
+        packed.a > 0.0 && packed.a < 1.0 &&
+        abs(leftTexel.g + packed.a - 1.0) < edgeAgreementTolerance &&
+        abs(rightTexel.a + packed.g - 1.0) < edgeAgreementTolerance &&
+        abs(upTexel.b + packed.r - 1.0) < edgeAgreementTolerance &&
+        abs(downTexel.r + packed.b - 1.0) < edgeAgreementTolerance;
+        if (isFlatPackedData)
+        return mad(packed, 2.0, -1.0);
+
+        return packed.r - float4(upTexel.r, rightTexel.r, downTexel.r, leftTexel.r);
+
+    }
+
     SurfaceInfo MaterialVanilla(HitInfo hitInfo, GeometryInfo geometryInfo, ObjectInstance objectInstance)
     {
         SurfaceInfo surfaceInfo;
         surfaceInfo.Init();
 
         uint normalByteOffset = objectInstance.offsetPack1 >> 8;
-        float3 modelSpaceNormal = normalByteOffset ? geometryInfo.vertexNormal : geometryInfo.modelNormal;
-        surfaceInfo.normal = safeNormalize(mul(modelSpaceNormal, (float3x3)objectInstance.modelToWorld), geometryInfo.modelNormal);
+        float3 modelSpaceNormal = normalByteOffset ? geometryInfo.modelSpaceVertexNormal : geometryInfo.modelSpaceGeometryNormal;
+        float3 worldGeometryNormal = normalize(mul(geometryInfo.modelSpaceGeometryNormal, (float3x3)objectInstance.modelToWorld));
+        surfaceInfo.normal = safeNormalize(mul(modelSpaceNormal, (float3x3)objectInstance.modelToWorld), worldGeometryNormal);
 
-        surfaceInfo.position = mul(float4(geometryInfo.position, 1), objectInstance.modelToWorld);
-        surfaceInfo.prevPosition = mul(float4((objectInstance.flags & kObjectInstanceFlagHasMotionVectors) ? geometryInfo.previousPosition : geometryInfo.position, 1), objectInstance.prevModelToWorld);
+        surfaceInfo.position = mul(float4(geometryInfo.modelSpacePosition, 1), objectInstance.modelToWorld);
+        surfaceInfo.prevPosition = mul(float4((objectInstance.flags & kObjectInstanceFlagHasMotionVectors) ? geometryInfo.modelSpacePreviousPosition : geometryInfo.modelSpacePosition, 1), objectInstance.prevModelToWorld);
 
         float4 color = 1..xxxx;
         float4 vertColor = geometryInfo.color;
@@ -403,22 +485,26 @@
                 colorTex.GetDimensions(size.x, size.y);
                 uv += 1.0 / size;
             }
-            color = colorTex.SampleLevel(pointSampler, uv, 0);
+            color = colorTex.SampleLevel(defaultSampler, uv, 0);
         }
-        bool discardAlphaBlend = hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND && color.a == 0.0;
+        bool discardAlphaBlend;
+        if(hitInfo.materialType == MATERIAL_TYPE_ALPHA_BLEND)
+        {
+            discardAlphaBlend = color.a == 0.0;
+        }
         
         // For some reason terrain is not treated as having 0.5 threshold so we have to also explicitly test for it, hence the `kObjectInstanceFlagChunk` part in below code.
         // Filled maps in first person or in item frames should also be treated as having 0.5 treshold, so we check for them here, with `!objectInstance.flags`.
         surfaceInfo.shouldDiscard = hitInfo.materialType == MATERIAL_TYPE_ALPHA_TEST 
         && (objectInstance.flags & (kObjectInstanceFlagAlphaTestThresholdHalf | kObjectInstanceFlagChunk) || !objectInstance.flags ? color.a < 0.5 : color.a == 0.0);
         
-     
+        
 
         if (objectInstance.flags & kObjectInstanceFlagHasSeasonsTexture)
         {
             Texture2D seasonsTexture = textures[objectInstance.secondaryTextureIdx];
 
-            vertColor.rgb = lerp(1..xxx, seasonsTexture.SampleLevel(pointSampler, vertColor.xy, 0).rgb * 2.0, vertColor.z);
+            vertColor.rgb = lerp(1..xxx, seasonsTexture.SampleLevel(defaultSampler, vertColor.xy, 0).rgb * 2.0, vertColor.z);
             vertColor.rgb *= vertColor.a;
             color.a = 1.0; // In vanilla RenderChunk this only applies to opaque and alpha test passes
         }
@@ -530,7 +616,7 @@
 
             if (pbr.flags & kPBRTextureDataFlagHasMaterialTexture)
             {
-                float4 texel = colorTex.SampleLevel(pointSampler, uv * pbr.colourToMaterialUvScale + pbr.colourToMaterialUvBias, 0);
+                float4 texel = colorTex.SampleLevel(defaultSampler, uv * pbr.colourToMaterialUvScale + pbr.colourToMaterialUvBias, 0);
                 mers.rgb = texel.rgb;
                 if (pbr.flags & kPBRTextureDataFlagHasSubsurfaceChannel)
                 mers.a = texel.a;
@@ -607,7 +693,7 @@
                     float scale = 22.5 / (0.125 * layer + 1.0);
                     uv = frac(uv / scale);
 
-                    float4 sample = colorTex.SampleLevel(pointSampler, uv, 0);
+                    float4 sample = colorTex.SampleLevel(defaultSampler, uv, 0);
                     portalColour += SRGBToLinear(sample.rgb) * COLORS[layer] / (0.125 * layer * layer + 1.0);
 
                     if (emissive == 0.0)
@@ -620,48 +706,25 @@
                 surfaceInfo.subsurface = 0.0;
             }
 
-            
-            if ( (pbr.flags & (kPBRTextureDataFlagHasNormalTexture | kPBRTextureDataFlagHasHeightMapTexture | kPBRTextureDataFlagHasPackedHeightNormalsTexture)))
+           if (pbr.flags & (kPBRTextureDataFlagHasNormalTexture | kPBRTextureDataFlagHasHeightMapTexture | kPBRTextureDataFlagHasPackedHeightNormalsTexture))
             {
                 float2 normalUV = uv * pbr.colourToNormalUvScale + pbr.colourToNormalUvBias;
-
-                float3 tangent = safeNormalize(mul(geometryInfo.tangent, (float3x3)objectInstance.modelToWorld), float3(1, 0, 0));
-                float3 bitangent = safeNormalize(mul(geometryInfo.bitangent, (float3x3)objectInstance.modelToWorld), float3(0, 1, 0));
+                float2 widthHeight;
+                colorTex.GetDimensions(widthHeight.x, widthHeight.y);
+                float2 texelSize = 1.0 / widthHeight;
+                float2 tileMin = min(pbr.colourToNormalUvBias, pbr.colourToNormalUvBias + pbr.colourToNormalUvScale);
+                float2 tileMax = max(pbr.colourToNormalUvBias, pbr.colourToNormalUvBias + pbr.colourToNormalUvScale);
 
                 float3 texNormal = float3(0, 0, 1);
-                
-
                 if (pbr.flags & kPBRTextureDataFlagHasNormalTexture)
                 {
-                    float2 texel = colorTex.SampleLevel(pointSampler, normalUV, 0).rg;
+                    float2 filteredNormalUV = clamp(normalUV, tileMin + texelSize, tileMax - texelSize);
+                    float2 texel = colorTex.SampleLevel(defaultSampler, filteredNormalUV, 0).rg;
                     texel = 2 * texel - 1;
-                    texNormal = float3(texel, sqrt(max(0, 1 - texel.x * texel.x - texel.y * texel.y)));
-                 
-                    
+                    texNormal = normalize(float3(texel, sqrt(max(0, 1 - dot(texel, texel)))));
                 }
                 else {
                     bool isPackedHeightmap = pbr.flags & kPBRTextureDataFlagHasPackedHeightNormalsTexture;
-                    float4 pixelEgdeNormals;
-
-                    if (isPackedHeightmap) {
-                        pixelEgdeNormals = colorTex.SampleLevel(pointSampler, normalUV, 0);
-
-                        #if 1
-                            // Workaround for a bug where heightmaps of flipbook terrain textures
-                            // are incorrectly classified as packed heightmaps instead of regular ones.
-                            // Consider this a traditional heightmap when all 3 rgb channels are equal and
-                            // when alpha is either 0, 1 or equal to red.
-                            isPackedHeightmap = (
-                            (
-                            pixelEgdeNormals.a != pixelEgdeNormals.r && 
-                            abs(pixelEgdeNormals.a - 0.5) < (0.5 - 0.5/255.0) // Equivalent to: pixelEgdeNormals.a != 0 && pixelEgdeNormals.a != 1
-                            ) || 
-                            pixelEgdeNormals.r != pixelEgdeNormals.g ||
-                            pixelEgdeNormals.g != pixelEgdeNormals.b
-                            );
-                        #endif
-                    }
-
                     if (isPackedHeightmap)
                     {
                         // This code is based on the Vibrant Visuals implementation of heightmaps, with packed egde normals.
@@ -669,20 +732,25 @@
                         // g_view.heightMapPixelEdgeWidth = 1/12
                         // g_view.recipHeightMapDepth = 1/4
                         const float kHeightMapFlattenEpsilon = 0.005;
-                        float2 widthHeight;
-                        colorTex.GetDimensions(widthHeight.x, widthHeight.y);
+                        float4 pixelEgdeNormals = SamplePixelEdgeNormals(colorTex, normalUV, tileMin, tileMax, texelSize);
                         float2 nudgeSampleCoord = frac(normalUV * widthHeight);
-                        pixelEgdeNormals = 2.0 * pixelEgdeNormals - 1.0;
-                        texNormal.xy = pixelEgdeNormals.yz * step(1.0 - g_view.heightMapPixelEdgeWidth, nudgeSampleCoord) - pixelEgdeNormals.wx * step(nudgeSampleCoord, g_view.heightMapPixelEdgeWidth);
+                        float2 upperEdgeWeight = smoothstep(
+                            1.0 - g_view.heightMapPixelEdgeWidth,
+                            1.0,
+                            nudgeSampleCoord);
+                        float2 lowerEdgeWeight = 1.0 - smoothstep(
+                            0.0,
+                            g_view.heightMapPixelEdgeWidth,
+                            nudgeSampleCoord);
+                        texNormal.xy = pixelEgdeNormals.yz * upperEdgeWeight -
+                            pixelEgdeNormals.wx * lowerEdgeWeight;
                         texNormal.xy *= step(kHeightMapFlattenEpsilon, abs(texNormal.xy));
                         texNormal.z = g_view.recipHeightMapDepth;
                     }
                     else
                     {
                         // This code is based on the Vibrant Visuals implementation of traditional grayscale heightmaps.
-                        
-                        float2 widthHeight;
-                        colorTex.GetDimensions(widthHeight.x, widthHeight.y);
+
                         float2 pixelCoord = normalUV * widthHeight;
                         {
                             const float kNudgePixelCentreDistEpsilon = 0.0625;
@@ -713,21 +781,25 @@
                         texNormal.z = g_view.recipHeightMapDepth;
                     }
                 }
-                // TODO: in the future make normal computations relative to vertex normal (doesn't make sense to do it now since entities have no PBR textures and blocks have no vertex normals).
-                
-                
-               
 
-                surfaceInfo.normal = safeNormalize(mul(texNormal,float3x3(tangent,bitangent,geometryInfo.geometryNormal)), geometryInfo.geometryNormal);
-                
-                // artifically reduce normal strength to reduce artifacts
-                //surfaceInfo.normal = normalize(lerp(surfaceInfo.normal, geometryInfo.geometryNormal, 0.5)); 
-                
+                texNormal.xy *= saturate(NORMAL_MAP_STRENGTH);
+                float normalSlope = length(texNormal.xy) / max(texNormal.z, 1e-3);
+                float slopeRoughness = normalSlope * NORMAL_MAP_ROUGHNESS_SCALE;
+                surfaceInfo.roughness = saturate(max(surfaceInfo.roughness, sqrt(slopeRoughness / (1.0 + slopeRoughness))));
+
+                // TODO: in the future make normal computations relative to vertex normal (doesn't make sense to do it now since entities have no PBR textures and blocks have no vertex normals).
+                float3x3 TBN = float3x3(
+                geometryInfo.modelSpaceGeometryTangent,
+                geometryInfo.modelSpaceGeometryBitangent,
+                geometryInfo.modelSpaceGeometryNormal
+                );
+                surfaceInfo.normal = normalize(mul(mul(texNormal, TBN), (float3x3)objectInstance.modelToWorld));
             }
         }
+        
 
         // Invert back facing normals.
-        //if (!hitInfo.frontFacing) surfaceInfo.normal = -surfaceInfo.normal;
+        if (!hitInfo.frontFacing) surfaceInfo.normal = -surfaceInfo.normal;
         // small albedo reduction to avoid overly bright surfaces
         if (!isEndPortal(objectInstance))
         {
@@ -758,7 +830,7 @@
         float3 F0;
         float3 IOR;
         
-        void SetUp(inout SurfaceInfo surface, in GeometryInfo geom, in float3 direction, in int bounceCount, out float parallaxHeight)
+        void SetUp(inout SurfaceInfo surface, in GeometryInfo geom, in ObjectInstance objectInstance, in float3 direction, in int bounceCount, out float parallaxHeight)
         {
             parallaxHeight = 0.0f;
             IOR = float3(1.333, 1.333, 1.333); // Default IOR for water
@@ -781,13 +853,14 @@
 
             float waveFade = 1.0 - smoothstep(WAVE_FADE_START, WAVE_FADE_END, distanceFromPlayer);
 
-            float3 flatNormal = geom.geometryNormal;
+            float3 flatNormal = normalize(mul(geom.modelSpaceGeometryNormal, (float3x3)objectInstance.modelToWorld));
             
             
             
             GerstnerSample wave;
             
             #if ENABLE_WATER_PARALLAX
+                const float waveTimeScale = 0.93f;
                 float3 flatPos = surface.position;
                 float3 displacedPos = surface.position;
                 parallaxHeight = EvaluateWaterParallax(
@@ -795,7 +868,7 @@
                 direction,
                 flatNormal,
                 g_view.waveWorksOriginInSteveSpace.xz,
-                g_view.time * 0.93,
+                g_view.time * waveTimeScale,
                 waveFade,
                 displacedPos,
                 wave
@@ -808,11 +881,11 @@
                     float2 currentXZ = flatPos.xz - g_view.waveWorksOriginInSteveSpace.xz;
                     currentXZ -= floor(currentXZ / 1024.0f) * 1024.0f;
                     currentXZ += displacedPos.xz - flatPos.xz;
-                    GerstnerSample currentWave = SampleGerstner(currentXZ, g_view.time * 0.85f);
+                    GerstnerSample currentWave = SampleGerstner(currentXZ, g_view.time * waveTimeScale);
                     float2 previousXZ = surface.prevPosition.xz - previousFrame.yz;
                     previousXZ -= floor(previousXZ / 1024.0f) * 1024.0f;
                     previousXZ += displacedPos.xz - flatPos.xz;
-                    GerstnerSample previousWave = SampleGerstner(previousXZ, previousFrame.x * 0.85f);
+                    GerstnerSample previousWave = SampleGerstner(previousXZ, previousFrame.x * waveTimeScale);
                     float2 previousPosXZ = surface.prevPosition.xz + (displacedPos.xz - flatPos.xz);
                     float previousFade = 1.0f - smoothstep(WAVE_FADE_START, WAVE_FADE_END,
                     length(surface.prevPosition.xz - g_view.previousViewOriginSteveSpace.xz));
@@ -822,7 +895,7 @@
                     float2 horizontalMotion = currentWave.horizontalOffset * waveFade -
                     previousWave.horizontalOffset * previousFade;
                     previousXZ -= horizontalMotion;
-                    previousWave = SampleGerstner(previousXZ, previousFrame.x * 0.85f);
+                    previousWave = SampleGerstner(previousXZ, previousFrame.x * waveTimeScale);
                     previousPosXZ -= horizontalMotion;
                     surface.prevPosition.xz = previousPosXZ;
                     surface.prevPosition.y += (displacedPos.y - flatPos.y) +
@@ -848,7 +921,7 @@
             // Fade waves out with distance
             float fade = 1.15 - exp(-distanceFromPlayer / 32);
 
-            normal = lerp(normal, flatNormal, fade);
+            normal = normalize(lerp(normal, flatNormal, fade));
             
             // roughness = lerp(0.235, roughness, waveFade);
             

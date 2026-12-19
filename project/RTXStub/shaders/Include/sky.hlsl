@@ -261,9 +261,11 @@
     static const float  H_MIE        = inEnd ? 1.7f : 1.2f;
 
     static const float3 BETA_RAYLEIGH = float3(4.202f, 13.558f, 26.100f) * 1e-3f;
-    static const float3 END_RAYLEIGH = float3(5.32f, 1.26f, 28.56f) * 1e-3f;
+    static const float3 END_RAYLEIGH = float3(18.32f, 9.26f, 28.56f) * 1e-3f;
     static const float3 RAIN_RAYLEIGH = float3(33.202f, 33.558f, 33.900f) * 1e-3f;
-
+    static const float3 NETHER_RAYLEIGH = float3(24.202f, 14.558f, 1.900f) * 1e-3f;
+    static const float3 MARS_RAYLEIGH = float3(21.202f, 13.558f, 6.100f) * 1e-3f;
+    
     static const float  BETA_MIE_S    = 45.996f * 1e-3f;
     static const float  BETA_MIE_E    = 8.440f * 1e-3f;
 
@@ -274,10 +276,16 @@
 
     // [PRE99], see also https://www.desmos.com/calculator/giz0uiar7k
     float3 atmosphere_mieCoefficientsPreetham(float turbidity) {
+        #if MARS_ATMOSPHERE == 0
         turbidity = max(turbidity, 1.0f);
         const float3 a0 = float3(-0.005191f, -0.007839f, -0.012032f);
         const float3 a1 = float3( 0.005218f,  0.007880f,  0.012095f);
         return a0 + a1 * turbidity;
+        #else
+        const float3 a0 = float3(-0.003191f, -0.004839f, -0.006032f);
+        const float3 a1 = float3( 0.003218f,  0.004880f,  0.006095f);
+        return a0 + a1 * turbidity;
+        #endif
     }
 
     float sampleMieDensity(float altitude) {
@@ -289,11 +297,19 @@
     // Calculate the air density ratio at a given height (km) relative to sea level.
     // Fitted to U.S. Standard Atmosphere 1976. The coefficients are valid for km-scaled heights.
     float sampleRayleighDensity(float altitude) {
+        #if MARS_ATMOSPHERE == 0
         const float a0 = 0.00947927584794f;
         const float a1 = -0.138528179963f;
         const float a2 = -0.00235619411773f;
         float h = max(altitude, 0.0f);
         return exp2(a0 + a1 * h + a2 * h * h);
+        #else
+         const float a0 =  0.02331731f;
+    const float a1 = -0.12179474f;
+    const float a2 = -0.00045775f;
+    float h = max(altitude, 0.0f);
+    return exp2(a0 + a1 * h + a2 * h * h);
+    #endif
     }
 
     // Ozone density is kept in the same km-scaled domain as the rest of the atmosphere.
@@ -461,7 +477,7 @@
 
     #if SKY_MULTISCATTER_MODE == 1
         float3 EstimateAtmosphereMultipleScattering(
-        float3 pos, float3 sunDir, float3 localScattering,
+        float3 pos, float3 sunDir, bool isMoon, float3 localScattering,
         float3 rayleighColor, float3 mieCoeff, inout PathRNG rng)
         {
             const int MARCH_STEPS = 3;
@@ -497,7 +513,10 @@
                     float3 stepTransmittance = exp(-extinction * stepLength);
                     float3 integratedWeight = (1.0 - stepTransmittance) / max(extinction, 1e-6);
                     float3 scattering = dR * rayleighColor + dM * mieCoeff * SKY_MIE_SCATTERING_STRENGTH;
-                    float3 sunTransmittance = EvaluateSunDiscTransmittance(samplePos, sunDir, NextFloat(rng));
+                    float lightNoise = NextFloat(rng);
+                    float3 sunTransmittance = isMoon
+                        ? EvaluateAnalyticTransmittance(samplePos, sunDir, lightNoise)
+                        : EvaluateSunDiscTransmittance(samplePos, sunDir, lightNoise);
 
                     // Isotropic Mie avoids rare, extreme forward-lobe samples in this low-sample estimate.
                     float3 source = (dR * rayleighColor * phaseRayleigh +
@@ -724,7 +743,7 @@
         }
 
 
-        const int SAMPLE_STEPS = 6;
+        const int SAMPLE_STEPS = 4;
         float rayDistance = t1 - t0;
         
 
@@ -733,10 +752,34 @@
         float3 totalLuminance = float3(0, 0, 0);
         float3 throughput = float3(1, 1, 1);
         
-        float3 rayleighColor = inEnd ? END_RAYLEIGH : RAYLEIGH_SCATTERING_BASE;
+        float3 rayleighColor = MARS_ATMOSPHERE ? MARS_RAYLEIGH : RAYLEIGH_SCATTERING_BASE;
+        rayleighColor = inEnd ? END_RAYLEIGH : rayleighColor;
+        rayleighColor = inNether ? NETHER_RAYLEIGH : rayleighColor;
+
         float3 mieCoeff = GetAtmosphereMieCoefficients(ATMOSPHERE_TURBIDITY);
 
-        float cosTheta = dot(rayDir, sunDir);
+        float3 lightDir = sunDir;
+        float3 lightColor = 1.0f;
+        float lightIntensity = sunIntensity;
+        bool isMoon = false;
+        #if SKY_MULTISCATTER_MODE == 1
+            if (!inEnd)
+            {
+                float sunWeight = smoothstep(-DAY_NIGHT_BLEND_HEIGHT, DAY_NIGHT_BLEND_HEIGHT, sunDir.y);
+                if (sunWeight <= 0.0f)
+                    isMoon = true;
+                else if (sunWeight < 1.0f)
+                    isMoon = NextFloat(rng) >= sunWeight;
+                if (isMoon)
+                {
+                    lightDir = getTrueDirectionToMoon();
+                    lightColor = max(MOON_COLOR.rgb, 0.0f);
+                    lightIntensity = 0.00035f * exp2(MOON_COLOR.a * SUN_INTENSITY) * max(MOON_SKY_SCATTERING_BOOST, 0.0f);
+                }
+            }
+        #endif
+
+        float cosTheta = dot(rayDir, lightDir);
         
         float pR = RayleighPhase(cosTheta);
         float pM = KleinNishinaPhase(cosTheta, 2000);
@@ -768,7 +811,9 @@
             float3 stepTransmittance = exp(-extinction * stepLen);
             
 
-            float3 sunTransmittance = EvaluateSunDiscTransmittance(samplePos, sunDir, dither);
+            float3 sunTransmittance = isMoon
+                ? EvaluateAnalyticTransmittance(samplePos, lightDir, dither)
+                : EvaluateSunDiscTransmittance(samplePos, lightDir, dither);
             
             // Lighting logic
             float3 mieScattering =
@@ -779,19 +824,17 @@
             #if SKY_MULTISCATTER_MODE == 1
                 float3 localScattering = dR * rayleighColor + dM * mieCoeff * SKY_MIE_SCATTERING_STRENGTH;
                 float3 multiScattering = EstimateAtmosphereMultipleScattering(
-                samplePos, sunDir, localScattering, rayleighColor, mieCoeff, rng);
+                samplePos, lightDir, isMoon, localScattering, rayleighColor, mieCoeff, rng);
             #elif SKY_MULTISCATTER_MODE == 0
                 float3 multiScattering = multiscatterFactor * (dR + dM) * saturate(sunTransmittance + 0.25f);
-            #else
-                #error Invalid SKY_MULTISCATTER_MODE
             #endif
-            float3 stepLuminance = (directScattering + multiScattering) * sunIntensity;
+            float3 stepLuminance = (directScattering + multiScattering) * lightIntensity;
             
             
             float3 safeExtinction = max(extinction, float3(1e-4f, 1e-4f, 1e-4f));
             float3 integScattering = (stepLuminance - stepLuminance * stepTransmittance) / safeExtinction;
             totalLuminance += throughput * integScattering;
-            totalLuminance =  totalLuminance;
+            totalLuminance = inEnd ? (lerp(totalLuminance,endSkyColor(rayDir), ORIGINAL_END_SKY_INTENSITY)) : totalLuminance;
             throughput *= stepTransmittance;
         }
         

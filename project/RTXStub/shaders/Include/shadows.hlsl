@@ -98,8 +98,9 @@
                     SurfaceInfo surfaceInfo = MaterialVanilla(hitInfo, geometryInfo, object);  
                     
                     // Get depth from shadow ray origin to water intersection point
+                     float3 waterExtinction = calcTransmittance(q.CandidateTriangleRayT(), getMediaExtinction(MEDIA_TYPE_WATER).rgb); 
                     float3 caustics = sampleCausticsTexture(ray.Origin + ray.Direction * q.CandidateTriangleRayT(), q.CandidateTriangleRayT());
-                    transmission *= caustics; 
+                    transmission *= waterExtinction + caustics; 
                     
                     continue; 
                 } 
